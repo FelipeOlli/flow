@@ -148,6 +148,8 @@ flow/
 - **`serverExternalPackages: ["node-cron", "web-push"]`**: Ambos não podem ser bundled pelo webpack.
 - **`experimentalInstrumentationHook: true`**: Habilita `instrumentation.ts` que inicializa o cron no startup.
 - **EasyPanel**: Deploy via Dockerfile. Volume `/app/data` deve ser montado como persistente. Secrets injetados como variáveis de ambiente — nunca baked no build.
+- **Deploy pelo MCP do EasyPanel foi removido (2026-11-04)**: o MCP `easypanel` (e as entradas `npx easypanel-mcp` do `~/.claude/settings.json`) foi excluído por não funcionar. **Não contar com `mcp__easypanel__trigger_deploy` / `list_instances` / `get_service` etc.** — as tools somem no próximo reinício do Claude Code. O deploy passa a ser feito pelo painel do EasyPanel (`source.autoDeploy: false`, então o push **não** dispara build) ou por `docker build` + `docker push` + redeploy manual.
+- **Skill `easypanel-deploy` continua existindo** (`~/.claude/commands/easypanel-deploy.md` e `~/.claude/skills/Easypanel-deploy/`): é um gerador de Dockerfile/docker-compose/compose de infra, **não** depende do MCP — pode continuar sendo usada.
 - **VAPID keys**: `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` — necessárias para Web Push. A chave pública é servida via `/api/push/vapid` (runtime), **não** via `NEXT_PUBLIC_` (que exigiria rebuild). NÃO usar `NEXT_PUBLIC_VAPID_PUBLIC_KEY` para este fim.
 
 ### Web Push + Telegram (notificações)
@@ -238,6 +240,7 @@ flow/
 ### UI
 - **Dark theme fixo**: Toda a UI usa paleta Google Material Dark (`#202124`, `#2a2b2e`, `#3c4043`, `#e8eaed`, `#9aa0a6`).
 - **Português brasileiro**: Todos os textos de UI, mensagens de erro, labels.
+- **Faixa de "compromissos com participantes em aberto"** (`StaleGuestEventsPanel`, no `CalendarView`, acima do painel de concluídos, só ao ver hoje): evento com convidados não é levado pela migração e ficaria esquecido no dia original. A faixa busca os últimos 30 dias (`/api/tasks`), filtra pendentes com horário e `attendees.length > 0` (sem recusados/cancelados) e recarrega no boot, na virada do dia e ao fechar o popover.
 - **Otimistic UI**: Complete/incomplete e migração atualizam o estado local antes da resposta da API, com revert em caso de erro.
 - **Toast de erro**: `migrateResult` / `scheduleMigrateResultClear` reutilizado para erros de complete (`"Não foi possível salvar. Verifique o acesso ao calendário."`).
 
@@ -330,6 +333,45 @@ Manter as últimas 10 sessões. Sessões mais antigas podem ser condensadas em u
 ---
 
 ## 6. Última Sessão
+
+### 2026-11-04 (noite) — Remoção do MCP do EasyPanel
+
+**O que foi feito:** o MCP `easypanel` foi **removido** por não funcionar. Ele aparecia na lista de tools (`mcp__easypanel__list_instances`, `trigger_deploy`, `get_service`, `get_deployment_logs`…) mas não operava de forma confiável — em sessões anteriores o `trigger_deploy` foi bloqueado pelo classificador e o deploy ficou pendente duas vezes.
+
+**Onde ele estava configurado (três lugares, só um ativo):**
+
+| Local | Entrada | Estado |
+|-------|---------|--------|
+| `~/.claude.json` → `mcpServers.easypanel` (escopo user) | `node /Users/suporte/Documents/2.Projects/easypanel-mcp-multi/dist/index.js` | **Era o ativo** — removido via `claude mcp remove easypanel -s user` |
+| `~/.claude/settings.json` → `mcpServers.easypanel` | `npx easypanel-mcp` + token do painel `painel.sitecnologia.tec.br` | Removido |
+| `~/.claude/settings.json` → `mcpServers.Devpoint` | `npx easypanel-mcp` + token do painel `5.78.98.30:3000` | **Mantido** — é outro painel, com nome e credencial próprios (ver "pendências") |
+
+**Arquivos modificados:**
+- `~/.claude.json` — entrada `easypanel` removida do escopo user (via `claude mcp remove easypanel -s user`).
+- `~/.claude/settings.json` — bloco `mcpServers.easypanel` removido; o bloco `Devpoint` foi mantido.
+- `CLAUDE.md` — esta entrada + a nota em "Build & Deploy" (seção 3).
+
+**Nenhum arquivo do app Flow foi tocado.** Nenhuma mudança de código, nenhum teste, nenhum deploy.
+
+**Verificação:** `claude mcp list` → só `flow-secretaria: … ✔ Connected` · `claude mcp get easypanel` → *"No MCP server named easypanel"* · `claude mcp get Devpoint` → *"No MCP server named Devpoint"* (o `Devpoint` do `settings.json` nunca chegou a ser registrado como servidor ativo — confirmando que aquele bloco já era config morta) · `~/.claude/settings.json` continua com JSON válido.
+
+**Por que remover em vez de corrigir:** o `easypanel-mcp-multi` apontava para um build local (`dist/index.js`) com três instâncias hard-coded (Sintel, Devpoint, TropaDoFefe). O `easypanel-mcp` do npm (usado nas entradas do `settings.json`) é um pacote genérico que não expõe essas instâncias. Eram duas implementações diferentes do mesmo objetivo, nenhuma das duas confiável.
+
+**Impacto no fluxo de deploy (o ponto que importa):** o deploy do Flow passa a ser **manual**. Antes dava para disparar pelo MCP; agora é pelo painel do EasyPanel ou por `docker build` + `docker push` + redeploy. Reforça o que já estava valendo: **`source.autoDeploy: false` — o push para o GitHub não dispara build.** production continua precisando de deploy explícito.
+
+**Pendências (não feitas — perguntar antes de mexer):**
+1. **`Devpoint`** em `~/.claude/settings.json` — mesma família (`npx easypanel-mcp`), apontando para outro painel (`http://5.78.98.30:3000`). Não é o MCP do Flow e nunca funcionou; foi mantido por ser uma configuração de painel diferente. Se não for mais usada, remover também.
+2. **`easypanel-deploy`** — slash command (`~/.claude/commands/easypanel-deploy.md`) + skill (`~/.claude/skills/Easypanel-deploy/`). **Continuam funcionando**: são geradores de Dockerfile/docker-compose e não usam nenhuma tool do MCP (verificado por grep — zero referências a `mcp__easypanel__`). Não dependem da remoção.
+3. **`easypanel-mcp-multi`** — o projeto em `/Users/suporte/Documents/2.Projects/easypanel-mcp-multi` continua no disco. Pode ser apagado se não houver planos de corrigir o build local.
+
+**Nota de sessão:** as tools `mcp__easypanel__*` **continuam carregadas na sessão atual** (o servidor foi carregado no boot) — só saem no próximo reinício do Claude Code. Se uma tool do easypanel parecer "funcionar" agora, é resíduo da sessão, não da configuração.
+
+**Próximos passos:**
+1. Reiniciar o Claude Code para o `mcp__easypanel__*` sumir de vez.
+2. Decidir o destino do bloco `Devpoint` e da pasta `easypanel-mcp-multi`.
+3. Ao fazer o próximo deploy do Flow, lembrar: **push não é deploy** — o build precisa ser disparado no painel.
+
+---
 
 ### 2026-11-04 (tarde) — Responder convite pelo botão no Telegram
 
