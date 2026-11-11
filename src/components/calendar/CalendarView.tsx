@@ -14,6 +14,7 @@ import { DayView } from "./DayView";
 import { ThreeDayView } from "./ThreeDayView";
 import { WeekView } from "./WeekView";
 import { MonthView } from "./MonthView";
+import { StaleGuestEventsPanel } from "./StaleGuestEventsPanel";
 import { EventPopover, EventAnchorPoint } from "./EventPopover";
 import { TaskForm } from "@/components/tasks/TaskForm";
 import { DashboardView } from "@/components/dashboard/DashboardView";
@@ -198,6 +199,42 @@ export function CalendarView({ initialDate }: CalendarViewProps) {
   const [manualTargetDate, setManualTargetDate] = useState("");
   const [migrationIncludeAllDay, setMigrationIncludeAllDay] = useState(true);
   const [selectedTask, setSelectedTask] = useState<FlowTask | null>(null);
+
+  // Eventos com participantes que ficaram em aberto em dias anteriores — a migração não os
+  // leva pro dia seguinte, então sem esta faixa ninguém os veria.
+  const [staleGuestTasks, setStaleGuestTasks] = useState<FlowTask[]>([]);
+  const fetchStaleGuestTasks = useCallback(async () => {
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const endDate = startOfDay(new Date());
+      const startDate = addDays(endDate, -30);
+      const res = await fetch(
+        `/api/tasks?startDate=${startDate.toISOString()}&endDate=${endDate.toISOString()}&tz=${encodeURIComponent(tz)}`
+      );
+      if (!res.ok) return;
+      const data: FlowTask[] = await res.json();
+      if (!Array.isArray(data)) return;
+      setStaleGuestTasks(
+        data
+          .filter(
+            (t) =>
+              !t.isComplete &&
+              !t.isCancelled &&
+              !t.isAllDay &&
+              t.selfResponseStatus !== "declined" &&
+              (t.attendees?.length ?? 0) > 0
+          )
+          .sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime())
+      );
+    } catch {
+      // Silencioso: a faixa é acessória, não pode derrubar o app.
+    }
+  }, []);
+  const popoverOpen = selectedTask !== null;
+  // Recarrega no boot, na virada do dia e depois de fechar o popover (concluir/reagendar/cancelar).
+  useEffect(() => {
+    if (!popoverOpen) void fetchStaleGuestTasks();
+  }, [fetchStaleGuestTasks, todayDateKey, popoverOpen]);
   const [eventAnchor, setEventAnchor] = useState<EventAnchorPoint | null>(null);
   const [googleConnected, setGoogleConnected] = useState<boolean | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -422,6 +459,31 @@ export function CalendarView({ initialDate }: CalendarViewProps) {
       setDelegatedTasks((prev) => prev.filter((t) => t.id !== task.id));
       void fetchDelegated();
     } catch {
+      setMigrateResult("Não foi possível salvar. Verifique o acesso ao calendário.");
+      scheduleMigrateResultClear(4_000);
+    }
+  }
+
+  async function handleCompleteStale(task: FlowTask) {
+    setStaleGuestTasks((prev) => prev.filter((t) => t.id !== task.id));
+    try {
+      const res = await fetch(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          isComplete: true,
+          calendarId: task.calendarId ?? "primary",
+        }),
+      });
+      if (res.status === 401) {
+        router.replace("/sign-in");
+        return;
+      }
+      if (!res.ok) throw new Error("Failed to complete");
+    } catch {
+      setStaleGuestTasks((prev) =>
+        [...prev, task].sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime())
+      );
       setMigrateResult("Não foi possível salvar. Verifique o acesso ao calendário.");
       scheduleMigrateResultClear(4_000);
     }
@@ -1645,6 +1707,17 @@ export function CalendarView({ initialDate }: CalendarViewProps) {
       {!inAlternateView && loading && (
         <div className="flex justify-center items-center py-8">
           <div className="w-5 h-5 border-2 border-[#8ab4f8]/30 border-t-[#8ab4f8] rounded-full animate-spin" />
+        </div>
+      )}
+
+      {/* Faixa: compromissos com participantes que ficaram em aberto (acima dos concluídos) */}
+      {!inAlternateView && !loading && isViewingToday && (
+        <div className="px-4 pt-2">
+          <StaleGuestEventsPanel
+            tasks={staleGuestTasks}
+            onComplete={handleCompleteStale}
+            onEdit={openEventCard}
+          />
         </div>
       )}
 
