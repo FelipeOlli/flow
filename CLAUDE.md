@@ -203,6 +203,15 @@ flow/
 - **Disparo manual** pra teste: `POST /api/cron/secretaria` com `{"qual":"resumo|cobranca|fechamento|proximidade"}` e `{"dryRun":true}` devolve o texto sem enviar.
 - **Uma única ida ao Google por minuto**: o cron busca hoje+amanhã uma vez e entrega a mesma lista pro notifier e pra secretária (dobrar as buscas estourou o rate limit da API do Google).
 
+### Chaves de acesso da API e do MCP (painel "API e MCP")
+- **Duas origens, uma lista só** (`src/lib/api-keys.ts`): as chaves de **ambiente** (`FLOW_API_TOKEN` = leitura, `FLOW_API_WRITE_TOKEN` = escrita) já aparecem **vinculadas** no painel sem cadastro — o valor continua só no ambiente; no arquivo ficam apenas os ajustes (nome, agendas, pausada). As **geradas no painel** guardam só o hash SHA-256 (`flw_…`); o valor aparece uma vez, na criação.
+- **Estado**: `/app/data/.api-keys.json` (no .gitignore; override `API_KEYS_FILE` pra teste). O módulo não importa nada do app — o Node lê direto nos testes.
+- **Agendas por chave**: `agendas: null` = todas; lista de ids = só essas. Aplicado no **serviço** (`secretaria-service.ts`: `restringir()`/`agendaPermitida()`), então vale igual pra REST e pro `/mcp`. Detalhe/edição de evento fora do escopo → **404** (não revela que existe); criar em agenda fora → **403**; sem `agenda` e sem acesso à principal → 400.
+- **Chave de ambiente**: pode pausar, renomear e restringir agendas, **não** apagar nem girar pelo painel (troca a variável no EasyPanel).
+- **Auth centralizada em `avaliarToken()`** (`secretaria-auth.ts`) — REST e `/mcp` usam a mesma. Pausada → 401 "Chave pausada no painel". Sem chave de escrita nenhuma → 503 (comportamento antigo).
+- **Painel**: `src/components/dashboard/AcessoView.tsx` (botão de chave no header, `mode: "acesso"`); rotas `GET/POST /api/acesso` e `PATCH/DELETE /api/acesso/[id]` (sessão NextAuth, não bearer). "Último uso" gravado no máx. 1×/min por chave.
+- **Fora do escopo** (monitores internos — Telegram, cron) não passam por chave: usam o token do Google direto.
+
 ### Delegação e cobrança
 - **`delegateTo` é o responsável pela entrega**: `{ name, email }`, gravado em `extendedProperties.private` (`flowDelegateName` / `flowDelegateEmail`). **O nome é a chave**; o e-mail é opcional (só existe quando o responsável é um convidado do evento) e serve como info extra.
 - **`isDelegable` é independente** — significa "pode ser delegado", não "foi delegado para X".
@@ -333,6 +342,22 @@ Manter as últimas 10 sessões. Sessões mais antigas podem ser condensadas em u
 ---
 
 ## 6. Última Sessão
+
+### 2026-11-22 — Painel "API e MCP": chaves e agendas compartilhadas
+
+**O que foi feito:** área no app pra controlar o que a API e o MCP compartilham. Lista as chaves (as duas de ambiente já vinculadas), gera chaves novas (leitura ou escrita), define **quais agendas cada chave enxerga**, pausa, renomeia, gera novo valor e apaga (as do painel). Mostra a URL do MCP e da API.
+
+**Arquivos novos:** `src/lib/api-keys.ts` · `src/app/api/acesso/route.ts` · `src/app/api/acesso/[id]/route.ts` · `src/components/dashboard/AcessoView.tsx` · `tests/api-keys.test.mjs`
+**Arquivos modificados:** `src/lib/secretaria-auth.ts` (`avaliarToken`, principal, `registrarUso`) · `src/lib/secretaria-route.ts` (`agendasPermitidas` no ctx) · `src/lib/secretaria-service.ts` (filtro por agenda) · `src/app/mcp/route.ts` · `src/components/calendar/CalendarView.tsx` (botão + modo) · `.gitignore` · `.env.example` · `CLAUDE.md`
+
+**Verificação:** `tsc` limpo · `npm run build` OK · `npm run test:secretaria` → 81/81 (10 novos) · contra a agenda real: chave restrita à YFLume viu 1 agenda e 1 evento (sem restrição: 5 agendas, 168 eventos); criar na DevPoint com ela → 403; `/api/acesso` sem sessão → 401. **Não conferido visualmente** o painel no navegador.
+
+**Próximos passos:**
+1. Deploy no EasyPanel (push não dispara build). Ao abrir o painel em produção, as duas chaves de ambiente devem aparecer sozinhas.
+2. Conferir o painel no navegador (`npm run dev`).
+3. O servidor stdio (`~/.claude.json`) continua com as chaves de ambiente; pra restringir agenda de um cliente, gerar chave no painel e trocar o token dele.
+
+---
 
 ### 2026-11-04 (noite) — Remoção do MCP do EasyPanel
 

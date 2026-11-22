@@ -20,6 +20,7 @@ import { TaskForm } from "@/components/tasks/TaskForm";
 import { DashboardView } from "@/components/dashboard/DashboardView";
 import { WeeklyReviewView } from "@/components/dashboard/WeeklyReviewView";
 import { CobrancaView } from "@/components/dashboard/CobrancaView";
+import { AcessoView } from "@/components/dashboard/AcessoView";
 import { countOverdue } from "@/lib/delegation";
 import { getPushStatus, registerPush, unregisterPush, getActiveSubscription, type PushStatus } from "@/lib/push-client";
 import { VoiceCaptureModal } from "./VoiceCaptureModal";
@@ -109,10 +110,11 @@ interface CalendarViewProps {
 export function CalendarView({ initialDate }: CalendarViewProps) {
   const router = useRouter();
   const [view, setView] = useState<View>("day");
-  const [mode, setMode] = useState<"calendar" | "dashboard" | "weeklyReview" | "cobranca">("calendar");
+  const [mode, setMode] = useState<"calendar" | "dashboard" | "weeklyReview" | "cobranca" | "acesso">("calendar");
   const showDashboard = mode === "dashboard";
   const showWeeklyReview = mode === "weeklyReview";
   const showCobranca = mode === "cobranca";
+  const showAcesso = mode === "acesso";
   /** true quando o calendário não está visível (dashboard/revisão/cobrança no lugar). */
   const inAlternateView = mode !== "calendar";
 
@@ -1158,6 +1160,22 @@ export function CalendarView({ initialDate }: CalendarViewProps) {
               )}
             </button>
 
+            {/* API e MCP */}
+            <button
+              onClick={() => setMode("acesso")}
+              className={`w-8 h-8 flex-shrink-0 flex items-center justify-center rounded-full transition-colors ${
+                showAcesso
+                  ? "bg-[#3c4043] text-[#e8eaed]"
+                  : "text-[#9aa0a6] hover:text-[#e8eaed] hover:bg-[#2a2b2e]"
+              }`}
+              aria-label="API e MCP"
+              title="API e MCP — chaves e agendas compartilhadas"
+            >
+              <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
+              </svg>
+            </button>
+
             {/* Revisão Semanal */}
             {(() => {
               const isFriday = new Date().getDay() === 5;
@@ -1691,6 +1709,9 @@ export function CalendarView({ initialDate }: CalendarViewProps) {
 
       {/* Revisão Semanal */}
       {showWeeklyReview && <WeeklyReviewView />}
+
+      {/* API e MCP */}
+      {showAcesso && <AcessoView />}
 
       {/* Cobrança */}
       {showCobranca && (

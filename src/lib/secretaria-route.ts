@@ -16,6 +16,8 @@ export interface SecretariaContext {
   accessToken: string;
   timeZone: string;
   params: URLSearchParams;
+  /** Ids das agendas que a chave enxerga. `null` = todas. */
+  agendasPermitidas: string[] | null;
 }
 
 /**
@@ -46,7 +48,12 @@ export async function secretariaRoute(
     req.nextUrl.searchParams.get("tz") ?? process.env.DEFAULT_TIMEZONE ?? "America/Sao_Paulo";
 
   try {
-    const payload = await handler({ accessToken, timeZone, params: req.nextUrl.searchParams });
+    const payload = await handler({
+      accessToken,
+      timeZone,
+      params: req.nextUrl.searchParams,
+      agendasPermitidas: guard.principal.agendas,
+    });
     const res = NextResponse.json(payload, { headers: { "Cache-Control": "no-store" } });
     logAccess(req, 200, startedAt);
     return res;

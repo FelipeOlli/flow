@@ -1,15 +1,15 @@
-import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { autenticarChave, existeChave, registrarUso, type Principal } from "./api-keys";
 
 /**
  * Autenticação e proteção da API da secretária.
  *
- * Dois tokens, em variáveis de ambiente:
- * - `FLOW_API_TOKEN` — leitura.
- * - `FLOW_API_WRITE_TOKEN` — escrita (criar/editar/concluir eventos).
+ * As chaves vêm de dois lugares (ver `api-keys.ts`):
+ * - variáveis de ambiente: `FLOW_API_TOKEN` (leitura) e `FLOW_API_WRITE_TOKEN`
+ *   (escrita) — já vinculadas ao painel;
+ * - chaves geradas no painel de acesso, com agendas liberadas por chave.
  *
- * O token de escrita também lê (é um superconjunto), então dá pra usar ele
- * em qualquer cliente. O token do Google nunca sai do servidor — a API usa o
+ * A chave de escrita também lê (é um superconjunto). O token do Google nunca sai do servidor — a API usa o
  * token store interno.
  */
 
@@ -25,21 +25,12 @@ export function getClientKey(req: NextRequest): string {
   return req.headers.get("x-real-ip") ?? "local";
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) {
-    // Compara mesmo assim pra não vazar o tamanho por tempo.
-    crypto.timingSafeEqual(bufA, bufA);
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
 export interface TokenCheck {
   ok: boolean;
   status: number;
   erro?: string;
+  /** Quem chamou (só quando `ok`): permissão e agendas liberadas. */
+  principal?: Principal;
 }
 
 /**
@@ -55,19 +46,43 @@ export function extrairToken(req: NextRequest): string {
 }
 
 /**
- * Confere o token da requisição.
+ * Confere um valor de chave contra as chaves de ambiente e as do painel.
  *
- * Sem `exigirEscrita`, aceita o token de leitura **ou** o de escrita.
- * Com `exigirEscrita`, só o token de escrita passa.
+ * Sem `exigirEscrita`, qualquer chave ativa passa. Com `exigirEscrita`, só
+ * chave de escrita. A chave de escrita também lê (é superconjunto).
  */
+export function avaliarToken(token: string, opts?: { exigirEscrita?: boolean }): TokenCheck {
+  if (!existeChave()) {
+    return { ok: false, status: 503, erro: "FLOW_API_TOKEN não configurado no servidor" };
+  }
+  if (opts?.exigirEscrita && !existeChave("escrita")) {
+    return {
+      ok: false,
+      status: 503,
+      erro: "FLOW_API_WRITE_TOKEN não configurado no servidor — escrita desabilitada",
+    };
+  }
+
+  const auth = autenticarChave(token);
+  if (!auth.ok) {
+    return {
+      ok: false,
+      status: 401,
+      erro: auth.motivo === "pausada" ? "Chave pausada no painel" : "Token inválido",
+    };
+  }
+  if (opts?.exigirEscrita && auth.principal.permissao !== "escrita") {
+    return { ok: false, status: 401, erro: "Token sem permissão de escrita" };
+  }
+  return { ok: true, status: 200, principal: auth.principal };
+}
+
+/** Confere o token da requisição (cabeçalho `Authorization: Bearer`). */
 export function checkToken(
   req: NextRequest,
   opts?: { exigirEscrita?: boolean }
 ): TokenCheck {
-  const readToken = process.env.FLOW_API_TOKEN?.trim();
-  const writeToken = process.env.FLOW_API_WRITE_TOKEN?.trim();
   const token = extrairToken(req);
-
   if (!token) {
     return {
       ok: false,
@@ -75,33 +90,7 @@ export function checkToken(
       erro: "Token ausente. Use: Authorization: Bearer <FLOW_API_TOKEN>",
     };
   }
-
-  if (opts?.exigirEscrita) {
-    if (!writeToken) {
-      return {
-        ok: false,
-        status: 503,
-        erro: "FLOW_API_WRITE_TOKEN não configurado no servidor — escrita desabilitada",
-      };
-    }
-    if (!timingSafeEqual(token, writeToken)) {
-      return { ok: false, status: 401, erro: "Token sem permissão de escrita" };
-    }
-    return { ok: true, status: 200 };
-  }
-
-  const configured = readToken || writeToken;
-  if (!configured) {
-    return { ok: false, status: 503, erro: "FLOW_API_TOKEN não configurado no servidor" };
-  }
-  if (timingSafeEqual(token, configured)) {
-    return { ok: true, status: 200 };
-  }
-  // Token de escrita também lê.
-  if (writeToken && timingSafeEqual(token, writeToken)) {
-    return { ok: true, status: 200 };
-  }
-  return { ok: false, status: 401, erro: "Token inválido" };
+  return avaliarToken(token, opts);
 }
 
 export interface RateLimitResult {
@@ -142,7 +131,7 @@ export function logAccess(
 }
 
 export type GuardResult =
-  | { ok: true }
+  | { ok: true; principal: Principal }
   | { ok: false; response: NextResponse };
 
 /**
@@ -171,5 +160,6 @@ export function guardSecretaria(
     return { ok: false, response: res };
   }
 
-  return { ok: true };
+  registrarUso(token.principal!.id);
+  return { ok: true, principal: token.principal! };
 }

@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { criarServidorSecretaria } from "@/lib/secretaria-mcp";
 import { criarBackendDireto } from "@/lib/secretaria-service";
+import { avaliarToken } from "@/lib/secretaria-auth";
+import { registrarUso, type Principal } from "@/lib/api-keys";
 
 /**
  * Servidor MCP da secretária do Flow, servido por HTTP (Streamable HTTP).
@@ -42,17 +44,16 @@ function tokensApresentados(req: NextRequest): string[] {
 }
 
 /**
- * O token apresentado define o que o MCP pode fazer:
- * - token de leitura  → só consulta;
- * - token de escrita → consulta e grava.
+ * Quem está chamando. A chave define o que o MCP pode fazer:
+ * - chave de leitura  → só consulta;
+ * - chave de escrita → consulta e grava;
+ * e, em qualquer caso, só enxerga as agendas liberadas pra ela no painel.
  */
-function classificarToken(req: NextRequest): "leitura" | "escrita" | null {
-  const readToken = process.env.FLOW_API_TOKEN?.trim();
-  const writeToken = process.env.FLOW_API_WRITE_TOKEN?.trim();
-  const tokens = tokensApresentados(req);
-  if (tokens.length === 0) return null;
-  if (writeToken && tokens.includes(writeToken)) return "escrita";
-  if (readToken && tokens.includes(readToken)) return "leitura";
+function identificar(req: NextRequest): Principal | null {
+  for (const token of tokensApresentados(req)) {
+    const resultado = avaliarToken(token);
+    if (resultado.ok && resultado.principal) return resultado.principal;
+  }
   return null;
 }
 
@@ -87,14 +88,16 @@ function log(req: NextRequest, status: number, duracaoMs: number, extra?: string
 async function tratar(req: NextRequest): Promise<Response> {
   const inicio = Date.now();
 
-  const tipoToken = classificarToken(req);
-  if (!tipoToken) {
+  const principal = identificar(req);
+  if (!principal) {
     log(req, 401, Date.now() - inicio);
     return NextResponse.json(
       { erro: "Token inválido ou ausente. Use: Authorization: Bearer <FLOW_API_TOKEN>" },
       { status: 401, headers: CORS_HEADERS }
     );
   }
+
+  registrarUso(principal.id);
 
   const accept = req.headers.get("accept") ?? "";
 
@@ -115,8 +118,8 @@ async function tratar(req: NextRequest): Promise<Response> {
   // já está aqui, então o hop interno só trazia risco.
   //
   // As ferramentas de escrita só ficam ativas com o token de escrita.
-  const server = criarServidorSecretaria(criarBackendDireto(), {
-    podeEscrever: tipoToken === "escrita",
+  const server = criarServidorSecretaria(criarBackendDireto(principal.agendas), {
+    podeEscrever: principal.permissao === "escrita",
   });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

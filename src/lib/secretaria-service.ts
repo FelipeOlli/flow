@@ -1,4 +1,4 @@
-import { getEventFromAnyCalendar, getEventsInRange, listReadableCalendars, listWritableCalendars, createEvent, updateEvent, markEventComplete, markEventImportant, markEventUnimportant, markEventDelegable, markEventUndelegable, setEventDelegate, setEventCategory, setEventPillar } from "@/lib/google-calendar";
+import { listarEmailDoUsuario, getEventFromAnyCalendar, getEventsInRange, listReadableCalendars, listWritableCalendars, createEvent, updateEvent, markEventComplete, markEventImportant, markEventUnimportant, markEventDelegable, markEventUndelegable, setEventDelegate, setEventCategory, setEventPillar } from "@/lib/google-calendar";
 import {
   DEFAULT_LIMIT,
   MAX_RANGE_DAYS,
@@ -22,6 +22,7 @@ import {
 import { HttpError } from "@/lib/secretaria-route";
 import { getValidAccessToken } from "@/lib/token-store";
 import { normalizeText } from "@/lib/text";
+import type { FlowTask } from "@/types/task";
 import type {
   AgendaSecretaria,
   CategoriaEvento,
@@ -49,13 +50,32 @@ import type {
 export interface SecretariaCtx {
   accessToken: string;
   timeZone: string;
+  /**
+   * Ids das agendas que a chave enxerga (definido no painel de acesso).
+   * `null`/ausente = todas.
+   */
+  agendasPermitidas?: string[] | null;
+}
+
+function agendaPermitida(ctx: SecretariaCtx, calendarId?: string): boolean {
+  if (!ctx.agendasPermitidas) return true;
+  return !!calendarId && ctx.agendasPermitidas.includes(calendarId);
+}
+
+/** Tira dos resultados o que a chave não tem direito de ver. */
+function restringir(ctx: SecretariaCtx, tasks: FlowTask[]): FlowTask[] {
+  const permitidas = ctx.agendasPermitidas;
+  if (!permitidas) return tasks;
+  return tasks.filter((t) => !!t.calendarId && permitidas.includes(t.calendarId));
 }
 
 /** Lista as agendas visíveis pelo token (inclui compartilhadas só-leitura). */
 export async function listarAgendas(ctx: SecretariaCtx): Promise<{ agendas: AgendaSecretaria[] }> {
   const agendas = await listReadableCalendars(ctx.accessToken);
   return {
-    agendas: agendas.map((a) => ({
+    agendas: agendas
+      .filter((a) => agendaPermitida(ctx, a.id))
+      .map((a) => ({
       id: a.id,
       nome: a.name,
       cor: a.bgColor ?? null,
@@ -96,7 +116,7 @@ export async function listarEventos(
   const { startUtc } = getUtcRangeForDateKey(fromKey, ctx.timeZone);
   const endUtc = getUtcRangeForDateKey(toKey, ctx.timeZone).endUtc;
 
-  const tasks = await getEventsInRange(ctx.accessToken, startUtc, endUtc, ctx.timeZone);
+  const tasks = restringir(ctx, await getEventsInRange(ctx.accessToken, startUtc, endUtc, ctx.timeZone));
   const filtered = filterEvents(tasks, {
     agenda,
     de: fromKey,
@@ -133,7 +153,7 @@ export async function listarProximos(
   const searchStart = new Date(now.getTime() - 60 * 60_000);
   const searchEnd = new Date(now.getTime() + minutos * 60_000);
 
-  const tasks = await getEventsInRange(ctx.accessToken, searchStart, searchEnd, ctx.timeZone);
+  const tasks = restringir(ctx, await getEventsInRange(ctx.accessToken, searchStart, searchEnd, ctx.timeZone));
   const upcoming = findUpcoming(
     tasks,
     now.getTime(),
@@ -168,7 +188,7 @@ export async function listarEmAberto(
   const { startUtc } = getUtcRangeForDateKey(fromKey, ctx.timeZone);
   const { endUtc } = getUtcRangeForDateKey(toKey, ctx.timeZone);
 
-  const tasks = await getEventsInRange(ctx.accessToken, startUtc, endUtc, ctx.timeZone);
+  const tasks = restringir(ctx, await getEventsInRange(ctx.accessToken, startUtc, endUtc, ctx.timeZone));
   const abertos = findOpenTasks(
     tasks,
     Date.now(),
@@ -198,7 +218,7 @@ export async function listarPorResponsavel(
   const { startUtc } = getUtcRangeForDateKey(shiftDateKey(todayKey, -180), ctx.timeZone);
   const { endUtc } = getUtcRangeForDateKey(shiftDateKey(todayKey, 60), ctx.timeZone);
 
-  const tasks = await getEventsInRange(ctx.accessToken, startUtc, endUtc, ctx.timeZone);
+  const tasks = restringir(ctx, await getEventsInRange(ctx.accessToken, startUtc, endUtc, ctx.timeZone));
   const encontrados = findByResponsavel(tasks, pessoa, params.incluirFeriados);
 
   const { dados, paginacao } = paginate(
@@ -216,7 +236,10 @@ export async function listarEventoPorId(
   params: { id: string }
 ): Promise<{ evento: EventoSecretaria }> {
   const task = await getEventFromAnyCalendar(ctx.accessToken, params.id);
-  if (!task) throw new HttpError(404, "Evento não encontrado");
+  // Fora das agendas da chave: 404, pra não revelar que o evento existe.
+  if (!task || !agendaPermitida(ctx, task.calendarId)) {
+    throw new HttpError(404, "Evento não encontrado");
+  }
   return { evento: toSecretariaEvent(task, ctx.timeZone) };
 }
 
@@ -229,13 +252,14 @@ export async function listarEventoPorId(
  * O token do Google é lido a cada chamada, porque `getValidAccessToken()`
  * renova quando ele expira.
  */
-export function criarBackendDireto(): SecretariaBackend {
+export function criarBackendDireto(agendasPermitidas?: string[] | null): SecretariaBackend {
   async function ctx(): Promise<SecretariaCtx> {
     const accessToken = await getValidAccessToken();
     if (!accessToken) throw new HttpError(503, "Google Calendar não conectado");
     return {
       accessToken,
       timeZone: process.env.DEFAULT_TIMEZONE ?? "America/Sao_Paulo",
+      agendasPermitidas,
     };
   }
 
@@ -359,9 +383,19 @@ function montarHorarios(
 }
 
 /** Resolve o nome da agenda (parcial, sem acento) no id gravável. */
-async function resolverAgendaGravavel(accessToken: string, agenda?: string): Promise<string> {
+async function resolverAgendaGravavel(ctx: SecretariaCtx, agenda?: string): Promise<string> {
+  const { accessToken } = ctx;
   const alvo = agenda?.trim();
-  if (!alvo) return "primary";
+  if (!alvo) {
+    if (!ctx.agendasPermitidas) return "primary";
+    // Chave restrita: a agenda principal só vale se estiver entre as liberadas.
+    const emailPrincipal = await listarEmailDoUsuario(accessToken);
+    if (emailPrincipal && ctx.agendasPermitidas.includes(emailPrincipal)) return "primary";
+    throw new HttpError(
+      400,
+      "Esta chave não tem acesso à agenda principal. Informe `agenda` (veja listar_agendas)."
+    );
+  }
 
   const agendas = await listWritableCalendars(accessToken);
   const achada =
@@ -374,6 +408,9 @@ async function resolverAgendaGravavel(accessToken: string, agenda?: string): Pro
       400,
       `Agenda "${alvo}" não encontrada ou sem permissão de escrita. Use listar_agendas para ver as agendas.`
     );
+  }
+  if (!agendaPermitida(ctx, achada.id)) {
+    throw new HttpError(403, `Esta chave não tem acesso à agenda "${achada.name}".`);
   }
   return achada.id;
 }
@@ -424,7 +461,7 @@ export async function criarEvento(
   const categoria = validaCategoria(input.categoria);
   validaExclusividadeTags(categoria, delegavel);
 
-  const calendarId = await resolverAgendaGravavel(ctx.accessToken, input.agenda);
+  const calendarId = await resolverAgendaGravavel(ctx, input.agenda);
   const { startTime, endTime } = montarHorarios(
     input.data,
     input.horaInicio,
@@ -474,7 +511,9 @@ export async function atualizarEvento(
   validaExclusividadeTags(categoria, delegavel);
 
   const existente = await getEventFromAnyCalendar(ctx.accessToken, id);
-  if (!existente) throw new HttpError(404, "Evento não encontrado");
+  if (!existente || !agendaPermitida(ctx, existente.calendarId)) {
+    throw new HttpError(404, "Evento não encontrado");
+  }
   const calendarId = existente.calendarId ?? "primary";
   const escopo = mapaEscopo(input.escopo);
 
