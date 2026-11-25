@@ -715,8 +715,9 @@ export async function updateEvent(
     const body: calendar_v3.Schema$Event = {};
     if (updates.title !== undefined) body.summary = updates.title;
     if (updates.description !== undefined) body.description = updates.description;
-    if (startISO !== undefined) body.start = { dateTime: startISO, timeZone };
-    if (endISO !== undefined) body.end = { dateTime: endISO, timeZone };
+    // date: null limpa o início de dia inteiro ao converter para evento com horário
+    if (startISO !== undefined) body.start = { dateTime: startISO, timeZone, date: null };
+    if (endISO !== undefined) body.end = { dateTime: endISO, timeZone, date: null };
     if (updates.attendees !== undefined) body.attendees = updates.attendees.map((email) => ({ email }));
     if (updates.recurrence !== undefined) body.recurrence = updates.recurrence;
     return body;

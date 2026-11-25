@@ -79,6 +79,9 @@ export function EventPopover({
   const descriptionRef = useRef<HTMLTextAreaElement>(null);
   const [startTime, setStartTime] = useState(toLocalDatetime(task.startTime));
   const [endTime, setEndTime] = useState(toLocalDatetime(task.endTime));
+  // Evento de dia inteiro que o usuário escolheu transformar em evento com horário
+  const [convertToTimed, setConvertToTimed] = useState(false);
+  const allDay = task.isAllDay && !convertToTimed;
   const [calendarId, setCalendarId] = useState(task.calendarId ?? "primary");
   const [editIsImportant, setEditIsImportant] = useState(task.isImportant ?? false);
   const [editTag, setEditTag] = useState<"O" | "E" | "D" | null>(
@@ -184,6 +187,14 @@ export function EventPopover({
     setEndTime(format(end, "yyyy-MM-dd'T'HH:mm"));
   }
 
+  function startConvertToTimed() {
+    // Prefixo literal da data (nunca new Date("YYYY-MM-DD"): UTC drift)
+    const day = task.startTime.slice(0, 10);
+    setStartTime(`${day}T09:00`);
+    setEndTime(`${day}T10:00`);
+    setConvertToTimed(true);
+  }
+
   function handleStartChange(value: string) {
     setStartTime(value);
     const end = new Date(endTime);
@@ -199,6 +210,7 @@ export function EventPopover({
     setDescription(task.description ?? "");
     setStartTime(toLocalDatetime(task.startTime));
     setEndTime(toLocalDatetime(task.endTime));
+    setConvertToTimed(false);
     setCalendarId(task.calendarId ?? "primary");
     setEditIsImportant(task.isImportant ?? false);
     setEditTag(task.category === "operational" ? "O" : task.category === "strategic" ? "E" : task.isDelegable ? "D" : null);
@@ -418,7 +430,7 @@ export function EventPopover({
     if (task.isRecurring && !editRecurring) {
       updates.removeRecurrence = true;
     }
-    if (!task.isAllDay) {
+    if (!allDay) {
       updates.startTime = new Date(startTime).toISOString();
       updates.endTime = new Date(endTime).toISOString();
     }
@@ -467,7 +479,7 @@ export function EventPopover({
 
   function handleSaveInlineEdit() {
     if (!title.trim()) { setError("Digite um título"); return; }
-    if (!task.isAllDay && new Date(endTime) <= new Date(startTime)) {
+    if (!allDay && new Date(endTime) <= new Date(startTime)) {
       setError("Fim deve ser após início");
       return;
     }
@@ -917,7 +929,26 @@ export function EventPopover({
                   ))}
                 </div>
               </div>
-              {!task.isAllDay && (
+              {task.isAllDay && !task.isRecurring && (
+                convertToTimed ? (
+                  <button
+                    type="button"
+                    onClick={() => setConvertToTimed(false)}
+                    className="text-xs text-[#8ab4f8] hover:underline text-left"
+                  >
+                    Voltar para dia inteiro
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={startConvertToTimed}
+                    className="w-full py-2 rounded-xl text-xs font-medium bg-[#2a2b2e] text-[#8ab4f8] border border-[#3c4043] hover:border-[#8ab4f8] transition-colors"
+                  >
+                    Definir horário
+                  </button>
+                )
+              )}
+              {!allDay && (
                 <>
                   <div>
                     <label className="text-xs text-[#9aa0a6] mb-1.5 block">Duração rápida</label>
@@ -969,7 +1000,7 @@ export function EventPopover({
                 placeholder="Descrição"
               />
               {/* Repetir — eventos com horário; para recorrentes o toggle encerra a repetição */}
-              {!task.isAllDay && (
+              {!allDay && (
                 <div>
                   <div className="flex items-center justify-between">
                     <button

@@ -343,6 +343,16 @@ Manter as últimas 10 sessões. Sessões mais antigas podem ser condensadas em u
 
 ## 6. Última Sessão
 
+### 2026-11-25 — "Definir horário" em evento de dia inteiro
+
+**O que foi feito:** o popover de edição não mostrava Início/Fim em evento de dia inteiro (criado sem `hora_inicio` pela IA). Agora há o botão **"Definir horário"** (padrão 09:00–10:00 do mesmo dia, "Voltar para dia inteiro" desfaz), que converte o evento em evento com horário. Não aparece em recorrentes de dia inteiro.
+**Arquivos modificados:** `src/components/calendar/EventPopover.tsx` (`convertToTimed`/`allDay`) · `src/lib/google-calendar.ts` (`buildRequestBody` manda `date: null` junto de `dateTime` — sem isso o Google mantém o `date` e rejeita a conversão)
+**Decisões tomadas:** data-base pelo prefixo literal de `startTime` (nunca `new Date("YYYY-MM-DD")`). Conversão ao contrário (com horário → dia inteiro) não foi feita.
+**Verificação:** `tsc` limpo. **Não testado** no navegador nem contra o Google real.
+**Próximos passos:** testar no `npm run dev` com um evento de dia inteiro; deploy manual no EasyPanel.
+
+---
+
 ### 2026-11-22 — Painel "API e MCP": chaves e agendas compartilhadas
 
 **O que foi feito:** área no app pra controlar o que a API e o MCP compartilham. Lista as chaves (as duas de ambiente já vinculadas), gera chaves novas (leitura ou escrita), define **quais agendas cada chave enxerga**, pausa, renomeia, gera novo valor e apaga (as do painel). Mostra a URL do MCP e da API.
