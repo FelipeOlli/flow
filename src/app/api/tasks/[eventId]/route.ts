@@ -11,7 +11,8 @@ import {
   setEventCategory,
   setEventPillar,
   deleteEvent,
-  moveEventToCalendar,
+  moverEventoParaAgenda,
+  listWritableCalendars,
   updateEventRsvp,
   getEventById,
 } from "@/lib/google-calendar";
@@ -69,6 +70,7 @@ export async function PATCH(req: NextRequest, context: { params: Params }) {
         body.startTime !== undefined ||
         body.endTime !== undefined ||
         body.description !== undefined ||
+        body.location !== undefined ||
         body.attendees !== undefined ||
         body.recurrence !== undefined ||
         body.removeRecurrence !== undefined ||
@@ -83,22 +85,30 @@ export async function PATCH(req: NextRequest, context: { params: Params }) {
         const edited = hasUpdateFields
           ? await updateEvent(accessToken, eventId, body, tz, calendarId, updateScope)
           : null;
-        const moved = await moveEventToCalendar(
+        // O nome da agenda de destino vem junto — o `mapEvent` precisa dele
+        // pra devolver o `calendarName` do evento movido.
+        const destino = (await listWritableCalendars(accessToken)).find(
+          (c) => c.id === targetCalendarId
+        );
+        const movido = await moverEventoParaAgenda(
           accessToken,
           edited?.id ?? eventId,
           calendarId,
-          targetCalendarId
+          targetCalendarId,
+          updateScope === "all" ? "todas" : updateScope === "thisAndFollowing" ? "seguintes" : "esta",
+          { nome: destino?.name, cor: destino?.bgColor },
+          tz
         );
         task = attendanceStatus
           ? await updateEventRsvp(
               accessToken,
-              moved.id,
+              movido.id,
               targetCalendarId,
               attendanceStatus,
               userEmail,
               rsvpScope
             )
-          : moved;
+          : movido;
       } else {
         const edited = hasUpdateFields
           ? await updateEvent(accessToken, eventId, body, tz, calendarId, updateScope)

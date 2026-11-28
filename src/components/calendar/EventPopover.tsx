@@ -76,6 +76,7 @@ export function EventPopover({
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description ?? "");
+  const [location, setLocation] = useState(task.location ?? "");
   const descriptionRef = useRef<HTMLTextAreaElement>(null);
   const [startTime, setStartTime] = useState(toLocalDatetime(task.startTime));
   const [endTime, setEndTime] = useState(toLocalDatetime(task.endTime));
@@ -199,6 +200,7 @@ export function EventPopover({
     setDescription(task.description ?? "");
     setStartTime(toLocalDatetime(task.startTime));
     setEndTime(toLocalDatetime(task.endTime));
+    setLocation(task.location ?? "");
     setCalendarId(task.calendarId ?? "primary");
     setEditIsImportant(task.isImportant ?? false);
     setEditTag(task.category === "operational" ? "O" : task.category === "strategic" ? "E" : task.isDelegable ? "D" : null);
@@ -393,6 +395,8 @@ export function EventPopover({
     const updates: UpdateTaskInput = {
       title: title.trim(),
       description: description.trim() || undefined,
+      // String vazia limpa o local no Google — `undefined` não faria nada.
+      location: location.trim(),
       calendarId: task.calendarId ?? "primary",
       isImportant: editIsImportant,
       isDelegable: editTag === "D",
@@ -688,6 +692,13 @@ export function EventPopover({
                 </div>
               )}
 
+              {task.location && (
+                <div className="space-y-1">
+                  <p className="text-xs uppercase tracking-wide text-[#9aa0a6]">Local</p>
+                  <p className="text-sm text-[#e8eaed] break-words">📍 {task.location}</p>
+                </div>
+              )}
+
               {task.meetingUrl && (
                 <a
                   href={task.meetingUrl}
@@ -967,6 +978,13 @@ export function EventPopover({
                 rows={1}
                 className="w-full bg-[#2a2b2e] text-[#e8eaed] rounded-xl px-3 py-2 text-sm border border-[#3c4043] focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] resize-y overflow-y-auto min-h-[2.5rem] max-h-[60vh]"
                 placeholder="Descrição"
+              />
+              <input
+                type="text"
+                value={location}
+                onChange={(e) => setLocation(e.target.value)}
+                className="w-full bg-[#2a2b2e] text-[#e8eaed] rounded-xl px-3 py-2 text-sm border border-[#3c4043] focus:outline-none focus:ring-2 focus:ring-[#8ab4f8]"
+                placeholder="Local — endereço, sala, prédio"
               />
               {/* Repetir — eventos com horário; para recorrentes o toggle encerra a repetição */}
               {!task.isAllDay && (

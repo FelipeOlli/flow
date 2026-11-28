@@ -50,7 +50,10 @@ export interface SecretariaEvent {
   atualizado_em?: string;
   dias_em_aberto: number;
   descricao?: string;
+  /** Local físico do evento (endereço). */
   local?: string;
+  /** Link da videoconferência (Google Meet). */
+  link_virtual?: string;
   importante: boolean;
   delegavel: boolean;
   recorrente: boolean;
@@ -96,7 +99,10 @@ export function toSecretariaEvent(task: FlowTask, timeZone: string): SecretariaE
     atualizado_em: task.updatedAt,
     dias_em_aberto: computeDaysOpen(task, timeZone),
     descricao: task.description,
-    local: task.meetingUrl,
+    /** Local físico do evento (campo `location` do Google Calendar). */
+    local: task.location,
+    /** Link da videoconferência (Google Meet). */
+    link_virtual: task.meetingUrl,
     importante: !!task.isImportant,
     delegavel: !!task.isDelegable,
     recorrente: !!task.isRecurring,

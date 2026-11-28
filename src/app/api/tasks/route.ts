@@ -57,6 +57,7 @@ export async function GET(req: NextRequest) {
             [
               t.title,
               t.description ?? "",
+              t.location ?? "",
               ...(t.attendees?.map((a) => `${a.name ?? ""} ${a.email ?? ""}`) ?? []),
             ].join(" ")
           );

@@ -28,7 +28,10 @@ export interface FlowTask {
   calendarBgColor?: string;
   attendees?: TaskAttendee[];
   selfResponseStatus?: AttendanceStatus;
+  /** Link da videoconferência (Google Meet, conferenceData). */
   meetingUrl?: string;
+  /** Local físico do evento, vem do campo `location` do Google Calendar. */
+  location?: string;
   isCancelled?: boolean;
   /** True se o evento tem RRULE ou é instância de série (singleEvents expandido). */
   isRecurring?: boolean;
@@ -68,6 +71,8 @@ export interface CreateTaskInput {
   startTime: string;
   endTime: string;
   description?: string;
+  /** Local físico do evento. */
+  location?: string;
   calendarId?: string;
   /** RRULE array, ex.: ["RRULE:FREQ=WEEKLY;BYDAY=MO"] */
   recurrence?: string[];
@@ -88,6 +93,8 @@ export interface UpdateTaskInput {
   startTime?: string;
   endTime?: string;
   description?: string;
+  /** Local físico do evento. String vazia remove. */
+  location?: string;
   isComplete?: boolean;
   isImportant?: boolean;
   isDelegable?: boolean;

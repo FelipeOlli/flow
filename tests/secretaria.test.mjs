@@ -64,6 +64,25 @@ async function api(path, { token, method = "GET", body } = {}) {
   return { status: res.status, body: parsed };
 }
 
+/**
+ * Apaga um evento direto na API do Google.
+ *
+ * A API da secretária não tem rota de delete (por decisão de projeto), mas o
+ * teste cria evento de verdade — então limpa direto pelo Google, usando o
+ * mesmo token que o app usa.
+ */
+async function apagarNoGoogle(eventId, calendarId) {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const arquivo = path.join(process.cwd(), ".token-store.json");
+  if (!fs.existsSync(arquivo)) return;
+  const { accessToken } = JSON.parse(fs.readFileSync(arquivo, "utf-8"));
+  await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
+    { method: "DELETE", headers: { Authorization: `Bearer ${accessToken}` } }
+  ).catch(() => {});
+}
+
 before(async () => {
   server = startServer();
   await waitForServer();
@@ -138,6 +157,18 @@ test("evento tem os campos do contrato", async () => {
     assert.ok(campo in evento, `evento sem o campo ${campo}`);
   }
   assert.ok(["aberto", "concluido", "cancelado", "recusado"].includes(evento.status));
+});
+
+test("evento expõe local e link_virtual separados", async () => {
+  const { status, body } = await api("/api/secretaria/eventos?limite=50", { token: TOKEN });
+  assert.equal(status, 200);
+  if (body.dados.length === 0) return; // agenda vazia
+  for (const evento of body.dados) {
+    // `local` é o endereço físico; o link de videoconferência é `link_virtual`.
+    // Um não pode vazar pro outro.
+    if (evento.local) assert.ok(!/^https?:\/\//.test(evento.local), "local recebeu um link");
+    if (evento.link_virtual) assert.match(evento.link_virtual, /^https?:\/\//);
+  }
 });
 
 test("filtro por agenda só devolve eventos daquela agenda", async () => {
@@ -392,4 +423,54 @@ test("POST /eventos recusa categoria desconhecida", async () => {
   });
   assert.equal(status, 400);
   assert.match(body.erro, /categoria/i);
+});
+
+// ─────────────────────── Local e movimentação de agenda ───────────────────────
+
+test("PATCH /eventos/{id} recusa agenda de destino inexistente", async () => {
+  const { body: lista } = await api("/api/secretaria/eventos?limite=1", { token: TOKEN });
+  const evento = lista.dados?.[0];
+  if (!evento) return; // agenda vazia
+
+  const { status, body } = await api(`/api/secretaria/eventos/${encodeURIComponent(evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { agendaDestino: "agenda-que-nao-existe-xyz" },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /agenda/i);
+});
+
+test("PATCH /eventos/{id} aceita snake_case em agenda_destino", async () => {
+  const { body: lista } = await api("/api/secretaria/eventos?limite=1", { token: TOKEN });
+  const evento = lista.dados?.[0];
+  if (!evento) return; // agenda vazia
+
+  const { status, body } = await api(`/api/secretaria/eventos/${encodeURIComponent(evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { agenda_destino: "agenda-que-nao-existe-xyz" },
+  });
+  // snake_case é normalizado pra camelCase. Se não fosse, o campo seria
+  // ignorado em silêncio e a resposta seria 200 (nada gravado).
+  assert.equal(status, 400, "agenda_destino não foi normalizado");
+  assert.match(body.erro, /agenda/i);
+});
+
+test("POST /eventos com local cria o evento com o local", async () => {
+  const { status, body } = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo: "teste de local",
+      data: "2026-12-15",
+      horaInicio: "10:00",
+      horaFim: "11:00",
+      local: "Rua de Teste, 123 — Sala 4",
+    },
+  });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.evento.local, "Rua de Teste, 123 — Sala 4");
+  assert.equal(body.evento.link_virtual, undefined);
+  await apagarNoGoogle(body.evento.id, body.evento.agenda_id);
 });

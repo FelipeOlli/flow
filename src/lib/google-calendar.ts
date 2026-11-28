@@ -6,6 +6,7 @@ import { CALENDAR_PILLAR_OVERRIDES } from "./pillar-config";
 import { parseReminderProp, serializeReminder } from "./reminder";
 import { rememberDelegateName } from "./delegate-contacts";
 import { normalizeText } from "./text";
+import { decidirEstrategiaMovimentacao } from "./movimentacao";
 import type { EventoChegada } from "./novos-eventos";
 
 const COMPLETE_COLOR_ID = "2";
@@ -100,6 +101,7 @@ function mapEvent(
     attendees: attendees.length > 0 ? attendees : undefined,
     selfResponseStatus: selfAttendee?.responseStatus as AttendanceStatus | undefined,
     meetingUrl,
+    location: event.location ?? undefined,
     isCancelled: event.status === "cancelled",
     isRecurring: recurrenceDisplay.isRecurring,
     recurrenceSummary: recurrenceDisplay.summary || undefined,
@@ -353,6 +355,7 @@ export async function createEvent(
   const requestBody: calendar_v3.Schema$Event = {
     summary: input.title,
     description: input.description,
+    location: input.location?.trim() || undefined,
     start: diaInteiro ? { date: input.startTime } : { dateTime: input.startTime, timeZone },
     end: diaInteiro ? { date: input.endTime } : { dateTime: input.endTime, timeZone },
     recurrence: input.recurrence?.length ? input.recurrence : undefined,
@@ -715,8 +718,8 @@ export async function updateEvent(
     const body: calendar_v3.Schema$Event = {};
     if (updates.title !== undefined) body.summary = updates.title;
     if (updates.description !== undefined) body.description = updates.description;
-    if (startISO !== undefined) body.start = { dateTime: startISO, timeZone };
-    if (endISO !== undefined) body.end = { dateTime: endISO, timeZone };
+    // Location vazia limpa o campo no Google — por isso não vira undefined.
+    if (updates.location !== undefined) body.location = updates.location.trim();
     if (updates.attendees !== undefined) body.attendees = updates.attendees.map((email) => ({ email }));
     if (updates.recurrence !== undefined) body.recurrence = updates.recurrence;
     return body;
@@ -1184,19 +1187,253 @@ export async function setEventPillar(
   return mapEvent(data, calendarId);
 }
 
-export async function moveEventToCalendar(
+/**
+ * Copia um evento (não recorrente) para outra agenda.
+ *
+ * Existe porque o `events.move` do Google **não move uma ocorrência isolada
+ * de uma série recorrente** — só a série inteira (mestre). Pra mover "esta
+ * ocorrência", o caminho é copiar o evento e apagar a ocorrência da origem.
+ */
+export async function copyEventToCalendar(
   accessToken: string,
   eventId: string,
   fromCalendarId: string,
-  toCalendarId: string
+  toCalendarId: string,
+  timeZone: string,
+  destino?: { nome?: string; cor?: string }
 ): Promise<FlowTask> {
   const calendar = getClient(accessToken);
-  const { data } = await calendar.events.move({
-    calendarId: fromCalendarId,
-    eventId,
-    destination: toCalendarId,
+  const { data: origem } = await calendar.events.get({ calendarId: fromCalendarId, eventId });
+
+  const requestBody: calendar_v3.Schema$Event = {
+    summary: origem.summary,
+    description: origem.description,
+    location: origem.location,
+    start: origem.start?.dateTime
+      ? { dateTime: origem.start.dateTime, timeZone }
+      : origem.start?.date
+        ? { date: origem.start.date }
+        : undefined,
+    end: origem.end?.dateTime
+      ? { dateTime: origem.end.dateTime, timeZone }
+      : origem.end?.date
+        ? { date: origem.end.date }
+        : undefined,
+    attendees: origem.attendees?.map((a) => ({ email: a.email })),
+    // As marcações do Flow (pilar, categoria, delegação, concluído) vivem no
+    // `extendedProperties.private` — sem copiar, o evento movido perde a tag.
+    extendedProperties: origem.extendedProperties
+      ? { private: { ...(origem.extendedProperties.private ?? {}) } }
+      : undefined,
+  };
+
+  const { data } = await calendar.events.insert({ calendarId: toCalendarId, requestBody });
+  return mapEvent(data, toCalendarId, destino?.nome ?? "", destino?.cor ?? "#4285f4");
+}
+
+/** Lê o COUNT de uma RRULE (número de repetições da série). */
+function rruleCount(recurrence: string[] | null | undefined): number | undefined {
+  const linha = recurrence?.find((l) => l.trim().toUpperCase().startsWith("RRULE"));
+  if (!linha) return undefined;
+  const parte = linha.split(";").find((p) => p.trim().toUpperCase().startsWith("COUNT="));
+  if (!parte) return undefined;
+  const n = Number(parte.split("=")[1]);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * Quantas ocorrências da série já passaram antes de `ate`.
+ *
+ * Necessário pra dividir uma série com `COUNT`: a parte que vai pra outra
+ * agenda precisa de um COUNT menor (o mesmo número absoluto de repetições,
+ * contadas a partir da nova data inicial).
+ */
+async function contarOcorrenciasAte(
+  calendar: ReturnType<typeof getClient>,
+  masterId: string,
+  calendarId: string,
+  inicio: string,
+  ate: string
+): Promise<number> {
+  const { data } = await calendar.events.instances({
+    calendarId,
+    eventId: masterId,
+    timeMin: inicio,
+    // Folga de 1 min: o `timeMax` do Google é exclusivo e a ocorrência pode
+    // começar exatamente em `ate`.
+    timeMax: new Date(new Date(ate).getTime() + 60_000).toISOString(),
+    maxResults: 2500,
   });
-  return mapEvent(data, toCalendarId);
+  const limite = new Date(ate).getTime();
+  return (data.items ?? []).filter((ev) => {
+    const inicioEv = ev.start?.dateTime ?? ev.start?.date;
+    if (!inicioEv) return false;
+    return new Date(inicioEv).getTime() < limite;
+  }).length;
+}
+
+/**
+ * Move um evento para outra agenda.
+ *
+ * O `events.move` do Google move só eventos inteiros: passar o id de uma
+ * ocorrência isolada de série recorrente dá erro 400. Por isso os escopos:
+ *
+ * - "esta"    — move só a ocorrência: copia pra agenda de destino e apaga a
+ *               ocorrência da origem.
+ * - "seguintes" — divide a série: a parte anterior fica na origem, a partir
+ *               desta ocorrência vai pra destino como série nova.
+ * - "todas"   — move a série inteira (o `events.move` do mestre).
+ */
+export async function moverEventoParaAgenda(
+  accessToken: string,
+  eventId: string,
+  fromCalendarId: string,
+  toCalendarId: string,
+  scope: "esta" | "seguintes" | "todas",
+  destino?: { nome?: string; cor?: string },
+  timeZone = "America/Sao_Paulo"
+): Promise<FlowTask> {
+  const calendar = getClient(accessToken);
+  const { data: evento } = await calendar.events.get({ calendarId: fromCalendarId, eventId });
+
+  const masterId = evento.recurringEventId;
+  const ehOcorrencia = Boolean(masterId);
+  const ehMestre = !ehOcorrencia && Boolean(evento.recurrence?.length);
+  const ehSerie = ehOcorrencia || ehMestre;
+
+  const estrategia = decidirEstrategiaMovimentacao({
+    ehRecorrente: ehSerie,
+    ehOcorrencia,
+    ehMestre,
+    escopo: scope,
+  });
+
+  // "mover" e "mover-serie": o `events.move` do Google. No caso da série, o
+  // alvo é o mestre — passar o id da ocorrência dá erro 400.
+  if (estrategia === "mover" || estrategia === "mover-serie") {
+    const { data } = await calendar.events.move({
+      calendarId: fromCalendarId,
+      eventId: estrategia === "mover-serie" ? masterId ?? eventId : eventId,
+      destination: toCalendarId,
+    });
+    return mapEvent(data, toCalendarId, destino?.nome ?? "", destino?.cor ?? "#4285f4");
+  }
+
+  // "copiar-e-apagar": só a ocorrência vai sozinha.
+  if (estrategia === "copiar-e-apagar") {
+    const copia = await copyEventToCalendar(
+      accessToken,
+      eventId,
+      fromCalendarId,
+      toCalendarId,
+      timeZone,
+      destino
+    );
+    await calendar.events.delete({ calendarId: fromCalendarId, eventId });
+    return copia;
+  }
+
+  // "seguintes" — divide a série em dois.
+  const { data: master } = await calendar.events.get({
+    calendarId: fromCalendarId,
+    eventId: masterId ?? eventId,
+  });
+
+  const originalStart =
+    evento.originalStartTime?.dateTime ??
+    evento.originalStartTime?.date ??
+    evento.start?.dateTime ??
+    evento.start?.date;
+  if (!originalStart) {
+    throw new Error("Não foi possível ler o início da ocorrência para dividir a série.");
+  }
+
+  // A série nova começa na ocorrência e mantém a duração original.
+  const inicio = evento.start?.dateTime ?? evento.start?.date ?? originalStart;
+  const fim = evento.end?.dateTime ?? evento.end?.date ?? inicio;
+  const duracaoMs = new Date(fim).getTime() - new Date(inicio).getTime();
+
+  // 1) Trunca a série de origem: só as ocorrências anteriores ficam.
+  //    `COUNT` é relativo ao DTSTART — a série original mantém o COUNT
+  //    (as ocorrências passadas já foram consumidas), mas ganha um UNTIL
+  //    no corte. A UNTIL vence o COUNT, então o resultado é o esperado.
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const cutoffMs = new Date(originalStart).getTime() - 1000;
+  const cutoffDate = new Date(cutoffMs);
+  const untilUtc =
+    `${cutoffDate.getUTCFullYear()}${pad(cutoffDate.getUTCMonth() + 1)}${pad(cutoffDate.getUTCDate())}` +
+    `${pad(cutoffDate.getUTCHours())}${pad(cutoffDate.getUTCMinutes())}${pad(cutoffDate.getUTCSeconds())}Z`;
+
+  const recurrenceTruncada = (master.recurrence ?? []).map((line) => {
+    if (!line.startsWith("RRULE:")) return line;
+    const partes = line
+      .slice(6)
+      .split(";")
+      .filter((p) => !p.startsWith("UNTIL="))
+      .concat(`UNTIL=${untilUtc}`);
+    return "RRULE:" + partes.join(";");
+  });
+
+  if (master.recurrence?.length) {
+    await calendar.events.patch({
+      calendarId: fromCalendarId,
+      eventId: masterId ?? eventId,
+      requestBody: { recurrence: recurrenceTruncada },
+    });
+  }
+
+  // 2) A parte que vai embora nasce como série nova na agenda de destino.
+  //    O COUNT é relativo ao DTSTART: a série nova recomeça na ocorrência,
+  //    então o COUNT tem que ser o número de ocorrências **que faltam**.
+  const totalCount = rruleCount(master.recurrence);
+  let countRestante: number | undefined;
+  if (totalCount !== undefined) {
+    const jaPassaram = await contarOcorrenciasAte(
+      calendar,
+      masterId ?? eventId,
+      fromCalendarId,
+      master.start?.dateTime ?? master.start?.date ?? originalStart,
+      originalStart
+    );
+    countRestante = Math.max(0, totalCount - jaPassaram);
+  }
+
+  const recurrenceNova = (master.recurrence ?? []).map((line) => {
+    if (!line.startsWith("RRULE:")) return line;
+    const partes = line
+      .slice(6)
+      .split(";")
+      .filter((p) => !p.startsWith("COUNT="));
+    if (countRestante !== undefined) partes.push(`COUNT=${countRestante}`);
+    return "RRULE:" + partes.join(";");
+  });
+
+  const novoInicio = new Date(inicio);
+  const novoFim = new Date(novoInicio.getTime() + duracaoMs);
+  const isDiaInteiro = !evento.start?.dateTime;
+
+  const requestBody: calendar_v3.Schema$Event = {
+    summary: evento.summary ?? master.summary ?? "",
+    description: evento.description ?? master.description ?? undefined,
+    location: evento.location ?? master.location ?? undefined,
+    start: isDiaInteiro
+      ? { date: evento.start?.date ?? originalStart }
+      : { dateTime: novoInicio.toISOString(), timeZone },
+    end: isDiaInteiro
+      ? { date: evento.end?.date ?? originalStart }
+      : { dateTime: novoFim.toISOString(), timeZone },
+    recurrence: recurrenceNova.length ? recurrenceNova : undefined,
+    attendees: evento.attendees?.map((a) => ({ email: a.email })),
+    extendedProperties: master.extendedProperties
+      ? { private: { ...(master.extendedProperties.private ?? {}) } }
+      : undefined,
+  };
+
+  const { data: novaSerie } = await calendar.events.insert({
+    calendarId: toCalendarId,
+    requestBody,
+  });
+  return mapEvent(novaSerie, toCalendarId, destino?.nome ?? "", destino?.cor ?? "#4285f4");
 }
 
 export async function deleteEvent(

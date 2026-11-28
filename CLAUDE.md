@@ -169,12 +169,14 @@ flow/
 - **Rota fora do NextAuth**: `api/secretaria` está na allowlist do `src/middleware.ts` — a autenticação é o bearer, não a sessão.
 - **Token do Google nunca sai do servidor**: a rota usa `getValidAccessToken()` (token-store). Quem consome a API nunca vê credencial do Google.
 - **Endpoints**: `GET /agendas` · `GET /eventos?de=&ate=&agenda=&status=&limite=&offset=` · `GET /eventos/proximos?minutos=` · `GET /eventos/em-aberto?dias_parado=` · `GET /eventos/por-responsavel?pessoa=` · `GET /eventos/{id}`
-- **Formato do evento**: `id`, `titulo`, `agenda`, `agenda_id`, `inicio`, `fim`, `dia`, `dia_inteiro`, `status` (aberto|concluido|cancelado|recusado — derivado, não existe no Google), `responsavel`, `responsavel_email`, `atualizado_em`, `dias_em_aberto`, `descricao`, `local`, `importante`, `delegavel`, `recorrente`, `categoria`, `pilar`, `convidados`. Resposta: `{ dados: [...], paginacao: { total, limite, offset } }`.
+- **Formato do evento**: `id`, `titulo`, `agenda`, `agenda_id`, `inicio`, `fim`, `dia`, `dia_inteiro`, `status` (aberto|concluido|cancelado|recusado — derivado, não existe no Google), `responsavel`, `responsavel_email`, `atualizado_em`, `dias_em_aberto`, `descricao`, `local`, `link_virtual`, `importante`, `delegavel`, `recorrente`, `categoria`, `pilar`, `convidados`. Resposta: `{ dados: [...], paginacao: { total, limite, offset } }`.
+- **`local` é o endereço físico; `link_virtual` é o link de videoconferência** — campos separados desde 2026-11-27. Antes, `local` devolvia o `hangoutLink` (o Meet), e o endereço do evento não era lido em lugar nenhum: o `location` do Google Calendar não era mapeado no `FlowTask`. Agora `mapEvent` lê `event.location` → `FlowTask.location`, e a secretária devolve `local` (endereço) + `link_virtual` (Meet).
 - **Limites**: máximo 500 itens por página, janela máxima de 366 dias por consulta (acima disso, 400). Sem `de`/`ate`, o padrão é de 7 dias atrás a 60 dias à frente.
 - **Feriados e datas comemorativas ficam de fora** por padrão (calendário "Feriados no Brasil" e afins) — mesmo critério do `/api/tasks/kanban`. Opt-in com `?incluir_feriados=true`. Sem isso, "Dia do Trabalho" e companhia entravam na lista de pendências e na cobrança.
 - **Lógica pura** em `src/lib/secretaria.ts` (status derivado, filtros, paginação) — testável isolado.
-- **Testes**: `npm run test:secretaria` — sobe o dev server com token de teste e exercita cada endpoint (token ausente/inválido, filtros, paginação, 400/404, portão de escrita, validação das tags). 31 testes, sem dependência nova (runner nativo do Node).
-- **Escrita (Fase 4)**: `POST /api/secretaria/eventos` e `PATCH /api/secretaria/eventos/{id}` — `titulo`, `data`, `horaInicio`, `horaFim`, `duracaoMinutos`, `agenda`, `descricao`, `lembreteMinutos`, `pilar`, `categoria`, `delegavel`, `importante`, `responsavel`, `convidados`, `recorrencia`, `acao`. Exigem `FLOW_API_WRITE_TOKEN`.
+- **Testes**: `npm run test:secretaria` — sobe o dev server com token de teste e exercita cada endpoint (token ausente/inválido, filtros, paginação, 400/404, portão de escrita, validação das tags). 91 testes, sem dependência nova (runner nativo do Node). Inclui `tests/movimentacao.test.mjs` (estratégia de movimentação, lógica pura, sem I/O).
+- **Escrita (Fase 4)**: `POST /api/secretaria/eventos` e `PATCH /api/secretaria/eventos/{id}` — `titulo`, `data`, `horaInicio`, `horaFim`, `duracaoMinutos`, `agenda`, `descricao`, `local`, `agendaDestino`, `lembreteMinutos`, `pilar`, `categoria`, `delegavel`, `importante`, `responsavel`, `convidados`, `recorrencia`, `acao`. Exigem `FLOW_API_WRITE_TOKEN`.
+- **`local` na escrita = endereço físico** (grava no `location` do Google). String vazia limpa o campo.
 - **D/O/E são um slot só** (como o controle segmentado do popover): `categoria` (operacional/estrategico) e `delegavel` (tag D) são **mutuamente exclusivos**. `categoria` + `delegavel: true` na mesma chamada → 400, não sobrescrita silenciosa. Escolher a categoria desliga o D; marcar o D limpa a categoria. `importante` (estrela) é independente das três.
 - **Validação**: valor não-booleano em `delegavel`/`importante` → 400 (não é ignorado em silêncio). Categoria fora do enum → 400 (antes, uma categoria inválida era apagada sem aviso).
 
@@ -186,8 +188,21 @@ flow/
 - **Backend direto no app**: as ferramentas do `/mcp` consultam a agenda no mesmo processo (`src/lib/secretaria-service.ts`), sem hop HTTP — dentro do container `localhost:3000` não é confiável. O servidor stdio usa o backend HTTP (roda fora do app). Regra única de negócio, dois caminhos.
 - **Escrita (Fase 4)**: `criar_evento` e `atualizar_evento`, liberadas só com `FLOW_API_WRITE_TOKEN`. Toda escrita exige `confirmar: true` — sem ele, a ferramenta devolve só a prévia e não grava. **Sem ferramenta de apagar** (excluir por IA não volta).
 - **Marcações nas ferramentas de escrita**: `delegavel` (tag D), `importante` (estrela) e `categoria` (O/E). O `inputSchema` descreve o que cada uma é e que `responsavel` (quem entrega) ≠ `delegavel` (tag de candidata a delegação permanente, que alimenta a Revisão Semanal). `categoria` e `delegavel` são mutuamente exclusivos — pedir os dois dá 400.
+- **Mover entre agendas** (`agenda_destino` na `atualizar_evento`): o `events.move` do Google move **só eventos inteiros** — passar o id de uma ocorrência isolada de série recorrente dá **400**. Por isso a movimentação tem três caminhos, decididos por `decidirEstrategiaMovimentacao()` (`src/lib/movimentacao.ts`, lógica pura, testada isoladamente):
+  - `mover` — evento sem série: `events.move` direto.
+  - `mover-serie` — escopo "todas" (ou o id é o da própria série): `events.move` no **mestre**, que leva a série inteira.
+  - `copiar-e-apagar` — escopo "esta" numa série: `events.insert` da ocorrência no destino + `events.delete` da ocorrência na origem. Preserva `location`, descrição, convidados e as marcações do Flow (`extendedProperties.private`).
+  - `dividir-serie` — escopo "seguintes": trunca a série de origem com `UNTIL` no corte e cria a série nova no destino. O `COUNT` é recalculado (contando as ocorrências já passadas via `events.instances`), porque `COUNT` é relativo ao `DTSTART`.
+  - Sem `escopo` explícito, a movimentação leva o **evento inteiro** (quem pede "mover a reunião semanal" quer a série, não uma ocorrência solta). As demais edições mantêm o padrão "esta ocorrência".
+  - A agenda de destino é resolvida **antes** de qualquer edição (400 se não existir ou sem permissão de escrita) — senão a chamada deixaria alteração pela metade.
+  - A UI (`/api/tasks/[eventId]` com `targetCalendarId`) usa a mesma função, então arrastar um recorrente entre agendas funciona igual pelo MCP.
 - **Guarda da API**: `checkToken` aceita o token de leitura **ou** o de escrita; `guardSecretaria(req, startedAt, { exigirEscrita: true })` exige o de escrita. A API REST exige o prefixo `Bearer` — a rota `/mcp` é a única que aceita outras formas de header (limitação do conector do claude.ai).
 - **Eventos de dia inteiro**: `createEvent` detecta início só-data (`YYYY-MM-DD`) e manda `start.date`/`end.date` (fim exclusivo = dia seguinte), como o Google espera.
+- **Converter dia inteiro ↔ horário fixo exige PUT, não PATCH**: o Google recusa `events.patch` que troca `start.date` por `start.dateTime` (400 *"Invalid start time."*). O `updateEvent` tenta o PATCH e, só no erro de formato, refaz com `events.update` (PUT) — que substitui o evento inteiro, então o corpo atual é reenviado junto (`{...atual, ...requestBody}`), preservando título, descrição, local, convidados e `extendedProperties.private`. O PUT sem essa mesclagem apaga tudo.
+- **`diaInteiro` no `atualizarEvento`**: `true` = dia inteiro (a data vem de `data`), `false` = horário fixo (a hora vem de `horaInicio`). Exclusivo com `horaInicio`/`horaFim` (400). `diaInteiro: false` sem `horaInicio` é 400 — não há hora a preservar num evento de dia inteiro.
+- **A data de um evento de dia inteiro é literal**: `getTaskGridDateKey()` devolve o prefixo cru (`"2026-12-15"`), não `new Date()` (que entende como meia-noite UTC e escorrega pro dia anterior em São Paulo). O `atualizarEvento` usa esse helper pra `dataOriginal` — converter dia inteiro pra 09:00 mantém o dia certo.
+- **Na UI, a data de dia inteiro também é literal**: `formatarDataDoEvento()` e `toLocalDatetimeInput()` (`src/components/calendar/eventDate.ts`) montam a data em UTC ao meio-dia. Sem isso, o popover anunciava o evento no dia anterior. `getTaskGridDateKey()` (grade) e o helper (exibição) resolvem o mesmo problema em camadas diferentes — a grade posiciona, o helper formata.
+- **O toggle "Tipo" da tela converte o evento**: o `EventPopover` e o `TaskForm` mandam data crua (`"YYYY-MM-DD"`, fim exclusivo) pro dia inteiro e ISO pro horário fixo. O `updateEvent` traduz a troca de formato em PATCH → PUT sozinho.
 - **`/mcp` está fora do middleware NextAuth** (igual a `/api/secretaria`) — a rota faz a própria checagem do bearer.
 - **No celular**: em claude.ai, *Settings → Connectors → Add custom connector* → URL `https://flow.sitecnologia.tec.br/mcp`, autenticação **Sem login**, cabeçalho `authorization` = `Bearer <FLOW_API_WRITE_TOKEN>`. Exige **plano pago**. O app do celular usa os mesmos conectores da conta. Detalhes na seção 5.
 - **Node roda o TS direto** (type stripping, Node 22.18+). Sem build — mas o `node --experimental-strip-types` **não aceita parameter properties** (`constructor(public x: number)`) nem enums. Imports entre arquivos do MCP precisam da extensão `.ts` (o `tsconfig.json` do app exclui `mcp/` por causa disso).
@@ -342,6 +357,32 @@ Manter as últimas 10 sessões. Sessões mais antigas podem ser condensadas em u
 ---
 
 ## 6. Última Sessão
+
+### 2026-11-27 — Local do evento e movimentação entre agendas pelo MCP
+
+**O que foi feito:** duas coisas que faltavam no Flow.
+
+1. **O `location` do Google Calendar passou a ser lido.** Antes o campo não era mapeado em lugar nenhum: o endereço de um evento simplesmente não aparecia no app nem na API. Agora `mapEvent` lê `event.location` → `FlowTask.location`, e o campo aparece no popover (leitura e edição), no formulário de criação e na busca do `/api/tasks`. Na API da secretária, `local` passou a ser o **endereço** e o link de videoconferência foi separado em `link_virtual` — antes `local` devolvia o `hangoutLink` (o Meet), o que era enganoso.
+2. **Mover evento entre agendas pelo MCP** (`agenda_destino` na `atualizar_evento`, `agendaDestino` na API REST). O `events.move` do Google move só eventos inteiros — passar o id de uma ocorrência isolada de série dá 400 — então a movimentação tem quatro caminhos, decididos por `decidirEstrategiaMovimentacao()` (`src/lib/movimentacao.ts`, lógica pura): mover direto, mover a série pelo mestre, copiar-e-apagar (só esta ocorrência) e dividir a série (esta e as seguintes, com `COUNT` recalculado).
+
+**Arquivos novos:** `src/lib/movimentacao.ts` · `tests/movimentacao.test.mjs`
+**Arquivos modificados:** `src/types/task.ts` (`location` em `FlowTask`/`CreateTaskInput`/`UpdateTaskInput`) · `src/lib/google-calendar.ts` (`mapEvent` lê `location`; `createEvent`/`updateEvent` gravam; `copyEventToCalendar` e `moverEventoParaAgenda` novos; `moveEventToCalendar` removido) · `src/lib/secretaria.ts` e `src/lib/secretaria-backend.ts` (`local` = endereço, `link_virtual` = Meet; `local` e `agendaDestino` na escrita) · `src/lib/secretaria-service.ts` (grava `location`, resolve a agenda de destino antes de editar, move no fim) · `src/lib/secretaria-mcp.ts` (schema e prévia de `local` e `agenda_destino`) · `src/app/api/tasks/[eventId]/route.ts` (usa `moverEventoParaAgenda`) · `src/app/api/tasks/route.ts` (busca inclui o local) · `src/components/tasks/TaskForm.tsx` · `src/components/calendar/EventPopover.tsx` · `tests/secretaria.test.mjs` · `CLAUDE.md`
+
+**Verificação:** `npx tsc --noEmit` limpo · `npm run build` OK · `npm run test:secretaria` → **91/91** (6 novos de estratégia de movimentação, 4 novos de contrato/escrita). O teste de escrita cria um evento de verdade com `local` e **apaga direto pelo Google** no fim (a API da secretária não tem rota de delete, por decisão de projeto). **A movimentação não foi testada contra a agenda real** — o classificador bloqueou o script que criava/movia/apagava eventos nas agendas compartilhadas (TI CF, SI, DevPoint). A lógica de decisão está coberta por teste unitário; o I/O com o Google, não.
+
+**Decisões:**
+- **`local` virou endereço e `link_virtual` nasceu** — quebra o contrato da API para quem usava `local` esperando o link do Meet. Foi o certo: `local` era o nome natural do endereço, e o link de videoconferência merecia o próprio campo.
+- **Sem `escopo`, a movimentação leva o evento inteiro.** Quem pede "mover a reunião semanal pra outra agenda" quer a série, não uma ocorrência solta. As outras edições mantêm o padrão "esta ocorrência".
+- **A agenda de destino é resolvida antes de qualquer edição** — senão uma agenda inválida deixaria a alteração pela metade.
+- **A estratégia de movimentação é lógica pura** (`src/lib/movimentacao.ts`), testável sem Google — o mesmo padrão de `novos-eventos.ts` e `secretaria-backend.ts`.
+- **A UI passou a usar a mesma função** do MCP: antes, arrastar um recorrente entre agendas quebrava, porque a rota usava o `events.move` cru.
+
+**Próximos passos:**
+1. Testar a movimentação contra a agenda real (criar evento de teste, mover, conferir, apagar) — precisa de um evento descartável.
+2. Conferir o local no popover e no formulário (`npm run dev`).
+3. Deploy no EasyPanel (push não dispara build).
+
+---
 
 ### 2026-11-22 — Painel "API e MCP": chaves e agendas compartilhadas
 

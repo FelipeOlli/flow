@@ -1,4 +1,4 @@
-import { listarEmailDoUsuario, getEventFromAnyCalendar, getEventsInRange, listReadableCalendars, listWritableCalendars, createEvent, updateEvent, markEventComplete, markEventImportant, markEventUnimportant, markEventDelegable, markEventUndelegable, setEventDelegate, setEventCategory, setEventPillar } from "@/lib/google-calendar";
+import { listarEmailDoUsuario, getEventFromAnyCalendar, getEventsInRange, listReadableCalendars, listWritableCalendars, createEvent, updateEvent, markEventComplete, markEventImportant, markEventUnimportant, markEventDelegable, markEventUndelegable, setEventDelegate, setEventCategory, setEventPillar, moverEventoParaAgenda } from "@/lib/google-calendar";
 import {
   DEFAULT_LIMIT,
   MAX_RANGE_DAYS,
@@ -20,6 +20,7 @@ import {
   zonedDateTimeToUtc,
 } from "@/lib/timezone";
 import { HttpError } from "@/lib/secretaria-route";
+import { extractErrorStatus } from "@/lib/migration";
 import { getValidAccessToken } from "@/lib/token-store";
 import { normalizeText } from "@/lib/text";
 import type { FlowTask } from "@/types/task";
@@ -303,6 +304,7 @@ function normalizarEntrada<T extends object>(body: unknown): T {
     duracao_minutos: "duracaoMinutos",
     lembrete_minutos: "lembreteMinutos",
     recorrencia: "recorrencia",
+    agenda_destino: "agendaDestino",
   };
   const saida: Record<string, unknown> = {};
   for (const [chave, valor] of Object.entries(bruto)) {
@@ -384,13 +386,27 @@ function montarHorarios(
 
 /** Resolve o nome da agenda (parcial, sem acento) no id gravável. */
 async function resolverAgendaGravavel(ctx: SecretariaCtx, agenda?: string): Promise<string> {
+  return (await resolverAgendaGravavelInfo(ctx, agenda)).id;
+}
+
+/**
+ * Igual ao `resolverAgendaGravavel`, mas devolve também nome e cor.
+ * Mover evento entre agendas precisa do nome do destino — o `mapEvent` grava
+ * `calendarName` no evento devolvido, e é ele que a API mostra como `agenda`.
+ */
+async function resolverAgendaGravavelInfo(
+  ctx: SecretariaCtx,
+  agenda?: string
+): Promise<{ id: string; nome: string; cor: string }> {
   const { accessToken } = ctx;
   const alvo = agenda?.trim();
   if (!alvo) {
-    if (!ctx.agendasPermitidas) return "primary";
+    if (!ctx.agendasPermitidas) return { id: "primary", nome: "", cor: "#4285f4" };
     // Chave restrita: a agenda principal só vale se estiver entre as liberadas.
     const emailPrincipal = await listarEmailDoUsuario(accessToken);
-    if (emailPrincipal && ctx.agendasPermitidas.includes(emailPrincipal)) return "primary";
+    if (emailPrincipal && ctx.agendasPermitidas.includes(emailPrincipal)) {
+      return { id: "primary", nome: "", cor: "#4285f4" };
+    }
     throw new HttpError(
       400,
       "Esta chave não tem acesso à agenda principal. Informe `agenda` (veja listar_agendas)."
@@ -412,7 +428,7 @@ async function resolverAgendaGravavel(ctx: SecretariaCtx, agenda?: string): Prom
   if (!agendaPermitida(ctx, achada.id)) {
     throw new HttpError(403, `Esta chave não tem acesso à agenda "${achada.name}".`);
   }
-  return achada.id;
+  return { id: achada.id, nome: achada.name, cor: achada.bgColor ?? "#4285f4" };
 }
 
 function mapaPilar(pilar?: PilarEvento) {
@@ -477,6 +493,7 @@ export async function criarEvento(
       startTime,
       endTime,
       description: input.descricao,
+      location: input.local?.trim() || undefined,
       calendarId,
       // 0 = sem lembrete; undefined = default do Flow (5 min).
       reminderMinutes: input.lembreteMinutos === 0 ? null : input.lembreteMinutos,
@@ -517,6 +534,12 @@ export async function atualizarEvento(
   const calendarId = existente.calendarId ?? "primary";
   const escopo = mapaEscopo(input.escopo);
 
+  // Resolve a agenda de destino ANTES de qualquer edição: se a agenda não
+  // existir, a chamada inteira falha sem deixar alteração pela metade.
+  const destino = input.agendaDestino?.trim()
+    ? await resolverAgendaGravavelInfo(ctx, input.agendaDestino)
+    : null;
+
   // Os marcadores de destaque não são aceitos pelo updateEvent — cada um é
   // uma operação própria, no mesmo padrão de pilar/categoria/responsável.
   const escopoMarcador = escopo === "all" ? "all" : "this";
@@ -524,6 +547,7 @@ export async function atualizarEvento(
   const updates: Parameters<typeof updateEvent>[2] = {};
   if (input.titulo !== undefined) updates.title = input.titulo;
   if (input.descricao !== undefined) updates.description = input.descricao;
+  if (input.local !== undefined) updates.location = input.local.trim();
   if (input.lembreteMinutos !== undefined) {
     updates.reminderMinutes = input.lembreteMinutos === 0 ? null : input.lembreteMinutos;
   }
@@ -550,6 +574,7 @@ export async function atualizarEvento(
   const temCamposGerais =
     updates.title !== undefined ||
     updates.description !== undefined ||
+    updates.location !== undefined ||
     updates.startTime !== undefined ||
     updates.reminderMinutes !== undefined;
 
@@ -604,6 +629,40 @@ export async function atualizarEvento(
   // alterações pedidas na mesma chamada.
   if (input.acao === "concluir") {
     task = await markEventComplete(ctx.accessToken, task.id, calendarId, escopo);
+  }
+
+  // Mover para outra agenda — por último, porque o `move` do Google não
+  // aceita outras alterações na mesma requisição (e o id pode mudar).
+  //
+  // Sem `escopo` explícito, a movimentação leva o evento **inteiro**: quem
+  // pede "mover a reunião semanal pra outra agenda" quer a série, não uma
+  // ocorrência solta. Já as demais edições mantêm o padrão ("esta").
+  if (destino && destino.id !== calendarId) {
+    const escopoMovimento =
+      escopo === "all" ? "todas" : escopo === "thisAndFollowing" ? "seguintes" : "esta";
+    try {
+      task = await moverEventoParaAgenda(
+        ctx.accessToken,
+        task.id,
+        calendarId,
+        destino.id,
+        escopoMovimento,
+        { nome: destino.nome, cor: destino.cor },
+        ctx.timeZone
+      );
+    } catch (err) {
+      const status = extractErrorStatus(err);
+      if (status === 403) {
+        throw new HttpError(
+          403,
+          `Sem permissão para mover o evento. A agenda de origem precisa ser gravável pelo dono da conta.`
+        );
+      }
+      if (status === 404) {
+        throw new HttpError(404, "Evento não encontrado na agenda de origem.");
+      }
+      throw err;
+    }
   }
 
   return { evento: toSecretariaEvent(task, ctx.timeZone) };

@@ -23,7 +23,10 @@ export interface EventoSecretaria {
   atualizado_em?: string;
   dias_em_aberto: number;
   descricao?: string;
+  /** Local físico do evento (endereço). */
   local?: string;
+  /** Link da videoconferência (Google Meet). */
+  link_virtual?: string;
   importante: boolean;
   delegavel: boolean;
   recorrente: boolean;
@@ -115,6 +118,8 @@ export interface ParamsCriarEvento {
   /** Nome ou id da agenda (padrão: principal). */
   agenda?: string;
   descricao?: string;
+  /** Local físico do evento (endereço). */
+  local?: string;
   /** Minutos de aviso. 0 = sem lembrete. */
   lembreteMinutos?: number;
   pilar?: PilarEvento;
@@ -138,6 +143,10 @@ export interface ParamsAtualizarEvento {
   horaInicio?: string;
   horaFim?: string;
   descricao?: string;
+  /** Local físico do evento (endereço). String vazia limpa. */
+  local?: string;
+  /** Agenda de destino — move o evento para outra agenda. */
+  agendaDestino?: string;
   lembreteMinutos?: number;
   pilar?: PilarEvento;
   /** `null` remove a categoria. */

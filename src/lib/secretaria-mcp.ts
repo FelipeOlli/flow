@@ -203,6 +203,7 @@ function formatarEvento(evento: EventoSecretaria): string {
   if (evento.responsavel) partes.push(`→ ${evento.responsavel}`);
   if (evento.dias_em_aberto > 0) partes.push(`(${evento.dias_em_aberto}d em aberto)`);
   if (evento.local) partes.push(`| ${evento.local}`);
+  if (evento.link_virtual) partes.push(`| 🎥 ${evento.link_virtual}`);
   return partes.join(" ");
 }
 
@@ -449,6 +450,7 @@ export function criarServidorSecretaria(
         duracao_minutos: z.number().int().optional().describe("Duração em minutos (se não houver hora_fim)."),
         agenda: z.string().optional().describe("Nome ou id da agenda (ex.: \"DevPoint\"). Padrão: principal."),
         descricao: z.string().optional().describe("Descrição do evento."),
+        local: z.string().optional().describe("Local físico do evento (endereço, sala, prédio)."),
         lembrete_minutos: z.number().int().optional().describe("Aviso antes do início. 0 = sem lembrete."),
         pilar: z
           .enum(["trabalho", "saude", "familia", "espiritualidade"])
@@ -479,6 +481,7 @@ export function criarServidorSecretaria(
           `• Quando: ${quando}`,
           args.agenda ? `• Agenda: ${args.agenda}` : "",
           args.descricao ? `• Descrição: ${args.descricao}` : "",
+          args.local ? `• Local: ${args.local}` : "",
           args.responsavel ? `• Responsável: ${args.responsavel}` : "",
           args.categoria ? `• Categoria: ${args.categoria}` : "",
           args.delegavel ? "• Delegável (tag D)" : "",
@@ -498,6 +501,7 @@ export function criarServidorSecretaria(
           duracaoMinutos: args.duracao_minutos,
           agenda: args.agenda,
           descricao: args.descricao,
+          local: args.local,
           lembreteMinutos: args.lembrete_minutos,
           pilar: args.pilar as PilarEvento | undefined,
           categoria: args.categoria as CategoriaEvento | undefined,
@@ -518,8 +522,9 @@ export function criarServidorSecretaria(
     {
       title: "Atualizar evento no Flow",
       description:
-        "Altera um evento existente (título, data, hora, descrição, lembrete, pilar, " +
-        "categoria, tag delegável, destaque, responsável) ou marca como concluído. " +
+        "Altera um evento existente (título, data, hora, descrição, local, lembrete, pilar, " +
+        "categoria, tag delegável, destaque, responsável) ou o move para outra agenda " +
+        "(`agenda_destino`) ou marca como concluído. " +
         "IMPORTANTE: chame em duas etapas — primeiro SEM `confirmar` para mostrar ao " +
         "usuário o que vai mudar, e só depois que o usuário autorizar, chame de novo " +
         "com `confirmar: true`. " +
@@ -534,6 +539,13 @@ export function criarServidorSecretaria(
         hora_inicio: z.string().optional().describe("Nova hora de início (HH:MM)."),
         hora_fim: z.string().optional().describe("Nova hora de término (HH:MM)."),
         descricao: z.string().optional().describe("Nova descrição."),
+        local: z.string().optional().describe("Novo local físico do evento (endereço, sala, prédio). String vazia limpa."),
+        agenda_destino: z
+          .string()
+          .optional()
+          .describe(
+            "Move o evento para outra agenda (nome ou id, ex.: \"DevPoint\"). Sem `escopo`, move o evento inteiro."
+          ),
         lembrete_minutos: z.number().int().optional().describe("Novo aviso. 0 = sem lembrete."),
         pilar: z
           .enum(["trabalho", "saude", "familia", "espiritualidade"])
@@ -564,6 +576,8 @@ export function criarServidorSecretaria(
           hora_inicio: args.hora_inicio,
           hora_fim: args.hora_fim,
           descricao: args.descricao,
+          local: args.local,
+          agenda_destino: args.agenda_destino,
           lembrete_minutos: args.lembrete_minutos,
           pilar: args.pilar,
           categoria: args.categoria,
@@ -592,6 +606,8 @@ export function criarServidorSecretaria(
           horaInicio: args.hora_inicio,
           horaFim: args.hora_fim,
           descricao: args.descricao,
+          local: args.local,
+          agendaDestino: args.agenda_destino,
           lembreteMinutos: args.lembrete_minutos,
           pilar: args.pilar as PilarEvento | undefined,
           categoria: args.categoria as CategoriaEvento | undefined,

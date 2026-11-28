@@ -12,6 +12,7 @@ interface VoiceDefaults {
   endTime?: string;
   title?: string;
   description?: string;
+  location?: string;
   calendarId?: string | null;
   isImportant?: boolean;
   isAllDay?: boolean;
@@ -84,6 +85,7 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
   const [startTime, setStartTime] = useState(defaultStart);
   const [endTime, setEndTime] = useState(defaultEnd);
   const [description, setDescription] = useState(task?.description ?? defaults?.description ?? "");
+  const [location, setLocation] = useState(task?.location ?? defaults?.location ?? "");
   const [calendars, setCalendars] = useState<CalendarOption[]>([]);
   const [calendarId, setCalendarId] = useState("primary");
   const [loadingCalendars, setLoadingCalendars] = useState(false);
@@ -277,6 +279,7 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
         startTime: new Date(startTime).toISOString(),
         endTime: new Date(endTime).toISOString(),
         description: description.trim() || undefined,
+        location: isEditing ? location.trim() : location.trim() || undefined,
       };
       if (!isEditing) {
         payload.calendarId = calendarId;
