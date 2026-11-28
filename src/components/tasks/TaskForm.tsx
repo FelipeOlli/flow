@@ -6,6 +6,7 @@ import { FlowTask, CreateTaskInput, UpdateTaskInput, CalendarOption, Pillar, Tas
 import { findConflicts, suggestFreeSlots } from "@/components/calendar/calendarLayout";
 import { DEFAULT_REMINDER_MINUTES, REMINDER_OPTIONS } from "@/lib/reminder";
 import { normalizeDelegateName } from "@/lib/delegation";
+import { shiftDateKey } from "@/lib/timezone";
 
 interface VoiceDefaults {
   startTime?: string;
@@ -48,7 +49,14 @@ const QUICK_DURATIONS = [
   { mins: 120, label: "2h" },
 ];
 
-function toLocalDatetimeValue(iso: string): string {
+function toLocalDatetimeValue(iso: string, isAllDay = false): string {
+  // Evento de dia inteiro tem data literal ("2026-12-15"): `new Date()`
+  // entende como meia-noite UTC e escorrega pro dia anterior em São Paulo.
+  if (isAllDay) {
+    const partes = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
+    if (partes) return `${partes[1]}-${partes[2]}-${partes[3]}T00:00`;
+    return "";
+  }
   try { return format(new Date(iso), "yyyy-MM-dd'T'HH:mm"); } catch { return ""; }
 }
 
@@ -75,15 +83,17 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
   const descriptionRef = useRef<HTMLTextAreaElement>(null);
 
   const defaultStart = task
-    ? toLocalDatetimeValue(task.startTime)
+    ? toLocalDatetimeValue(task.startTime, task.isAllDay)
     : buildDefaultStart(currentDate, defaults?.startTime);
   const defaultEnd = task
-    ? toLocalDatetimeValue(task.endTime)
+    ? toLocalDatetimeValue(task.endTime, task.isAllDay)
     : buildDefaultEnd(defaultStart, defaults?.endTime);
 
   const [title, setTitle] = useState(task?.title ?? defaults?.title ?? "");
   const [startTime, setStartTime] = useState(defaultStart);
   const [endTime, setEndTime] = useState(defaultEnd);
+  // Formato do evento: dia inteiro ou horário fixo.
+  const [isAllDay, setIsAllDay] = useState(task?.isAllDay ?? defaults?.isAllDay ?? false);
   const [description, setDescription] = useState(task?.description ?? defaults?.description ?? "");
   const [location, setLocation] = useState(task?.location ?? defaults?.location ?? "");
   const [calendars, setCalendars] = useState<CalendarOption[]>([]);
@@ -245,6 +255,32 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
     }
   }
 
+  /**
+   * Troca o evento entre dia inteiro e horário fixo.
+   *
+   * Quando vem de dia inteiro não há hora — o padrão é 09:00 às 10:00, que
+   * é o que a pessoa quer ao marcar "colocar às 9".
+   */
+  function handleAllDayToggle(novoIsAllDay: boolean) {
+    if (novoIsAllDay === isAllDay) return;
+    setIsAllDay(novoIsAllDay);
+    const data = startTime.slice(0, 10);
+    if (novoIsAllDay) {
+      setStartTime(`${data}T00:00`);
+      setEndTime(`${data}T00:00`);
+    } else {
+      setStartTime(`${data}T09:00`);
+      setEndTime(`${data}T10:00`);
+    }
+  }
+
+  /** Muda a data de um evento de dia inteiro. */
+  function handleAllDayDateChange(data: string) {
+    if (!data) return;
+    setStartTime(`${data}T00:00`);
+    setEndTime(`${data}T00:00`);
+  }
+
   const BYDAY_MAP = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
 
   function buildRRule(): string[] {
@@ -263,7 +299,7 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!title.trim()) { setError("Digite um título"); return; }
-    if (new Date(endTime) <= new Date(startTime)) {
+    if (!isAllDay && new Date(endTime) <= new Date(startTime)) {
       setError("O horário de fim deve ser após o início");
       return;
     }
@@ -276,9 +312,15 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
     try {
       const payload: CreateTaskInput | UpdateTaskInput = {
         title: title.trim(),
-        startTime: new Date(startTime).toISOString(),
-        endTime: new Date(endTime).toISOString(),
+        // Evento de DIA INTEIRO vai como data crua ("YYYY-MM-DD"), com fim
+        // exclusivo (dia seguinte) — o Google recusa `dateTime` num evento de
+        // dia inteiro. Evento com horário vai como ISO.
+        ...(isAllDay
+          ? { startTime: startTime.slice(0, 10), endTime: shiftDateKey(startTime.slice(0, 10), 1) }
+          : { startTime: new Date(startTime).toISOString(), endTime: new Date(endTime).toISOString() }),
         description: description.trim() || undefined,
+        // Em edição, string vazia limpa o local no Google (o patch ignora
+        // `undefined`); na criação, `undefined` simplesmente não grava.
         location: isEditing ? location.trim() : location.trim() || undefined,
       };
       if (!isEditing) {
@@ -353,18 +395,23 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
               className="w-full bg-[#2a2b2e] text-[#e8eaed] placeholder-[#9aa0a6] rounded-xl px-4 py-3 text-base focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] border border-[#3c4043]"
             />
 
-            {/* Quick duration */}
+            {/* Tipo — dia inteiro ou horário fixo. Converter o formato exige
+                PUT no Google (o PATCH é recusado); o `updateEvent` faz isso
+                sozinho quando necessário. */}
             <div>
-              <label className="text-xs text-[#9aa0a6] mb-1.5 block">Duração rápida</label>
-              <div className="grid grid-cols-4 gap-2">
-                {QUICK_DURATIONS.map(({ mins, label }) => (
+              <label className="text-xs text-[#9aa0a6] mb-1.5 block">Tipo</label>
+              <div className="grid grid-cols-2 gap-2">
+                {([
+                  { value: false, label: "Horário fixo" },
+                  { value: true, label: "Dia inteiro" },
+                ] as const).map(({ value, label }) => (
                   <button
-                    key={mins}
+                    key={label}
                     type="button"
-                    onClick={() => setDuration(mins)}
+                    onClick={() => handleAllDayToggle(value)}
                     className={`py-2 rounded-xl text-xs font-medium transition-colors
-                      ${currentDurationMins === mins
-                        ? "bg-emerald-500 text-white"
+                      ${isAllDay === value
+                        ? "bg-[#8ab4f8] text-[#202124]"
                         : "bg-[#2a2b2e] text-[#bdc1c6] hover:text-[#e8eaed] border border-[#3c4043]"}`}
                   >
                     {label}
@@ -373,18 +420,48 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {isAllDay ? (
               <div className="min-w-0">
-                <label className="text-xs text-[#9aa0a6] mb-1.5 block">Início</label>
-                <input type="datetime-local" value={startTime} onChange={(e) => handleStartChange(e.target.value)}
+                <label className="text-xs text-[#9aa0a6] mb-1.5 block">Data</label>
+                <input type="date" value={startTime.slice(0, 10)} onChange={(e) => handleAllDayDateChange(e.target.value)}
                   className="w-full min-w-0 bg-[#2a2b2e] text-[#e8eaed] rounded-xl px-2 sm:px-3 py-3 text-[11px] sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] border border-[#3c4043] appearance-none" />
               </div>
-              <div className="min-w-0">
-                <label className="text-xs text-[#9aa0a6] mb-1.5 block">Fim</label>
-                <input type="datetime-local" value={endTime} min={startTime} onChange={(e) => setEndTime(e.target.value)}
-                  className="w-full min-w-0 bg-[#2a2b2e] text-[#e8eaed] rounded-xl px-2 sm:px-3 py-3 text-[11px] sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] border border-[#3c4043] appearance-none" />
-              </div>
-            </div>
+            ) : (
+              <>
+                {/* Quick duration */}
+                <div>
+                  <label className="text-xs text-[#9aa0a6] mb-1.5 block">Duração rápida</label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {QUICK_DURATIONS.map(({ mins, label }) => (
+                      <button
+                        key={mins}
+                        type="button"
+                        onClick={() => setDuration(mins)}
+                        className={`py-2 rounded-xl text-xs font-medium transition-colors
+                          ${currentDurationMins === mins
+                            ? "bg-emerald-500 text-white"
+                            : "bg-[#2a2b2e] text-[#bdc1c6] hover:text-[#e8eaed] border border-[#3c4043]"}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="min-w-0">
+                    <label className="text-xs text-[#9aa0a6] mb-1.5 block">Início</label>
+                    <input type="datetime-local" value={startTime} onChange={(e) => handleStartChange(e.target.value)}
+                      className="w-full min-w-0 bg-[#2a2b2e] text-[#e8eaed] rounded-xl px-2 sm:px-3 py-3 text-[11px] sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] border border-[#3c4043] appearance-none" />
+                  </div>
+                  <div className="min-w-0">
+                    <label className="text-xs text-[#9aa0a6] mb-1.5 block">Fim</label>
+                    <input type="datetime-local" value={endTime} min={startTime} onChange={(e) => setEndTime(e.target.value)}
+                      className="w-full min-w-0 bg-[#2a2b2e] text-[#e8eaed] rounded-xl px-2 sm:px-3 py-3 text-[11px] sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] border border-[#3c4043] appearance-none" />
+                  </div>
+                </div>
+              </>
+            )}
             {/* Aviso de horário ocupado + sugestões */}
             {!isEditing && conflictData.conflicts.length > 0 && (
               <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 space-y-2">
@@ -424,6 +501,13 @@ export function TaskForm({ task, currentDate, defaults, existingTasks, skipConfl
               onChange={(e) => setDescription(e.target.value)}
               rows={2}
               className="w-full bg-[#2a2b2e] text-[#e8eaed] placeholder-[#9aa0a6] rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] border border-[#3c4043] resize-none overflow-hidden"
+            />
+            <input
+              type="text"
+              placeholder="Local (opcional) — endereço, sala, prédio"
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+              className="w-full bg-[#2a2b2e] text-[#e8eaed] placeholder-[#9aa0a6] rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] border border-[#3c4043]"
             />
             {/* Recurrence — only for new events */}
             {!isEditing && (

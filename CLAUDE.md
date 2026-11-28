@@ -384,6 +384,29 @@ Também entrou o parâmetro **`dia_inteiro`** na `atualizar_evento` (MCP) e `dia
 
 ---
 
+### 2026-11-27 (c) — Conversão dia inteiro ↔ horário fixo na tela
+
+**O que foi feito:** a conversão que a MCP já fazia, agora também na interface. O `EventPopover` (edição) e o `TaskForm` (criação/edição) ganharam um toggle **"Tipo: Horário fixo | Dia inteiro"**:
+
+- Ligar "Horário fixo" num evento de dia inteiro sugere **09:00 às 10:00** na mesma data — que é o que a pessoa quer ao marcar "colocar às 9".
+- Ligar "Dia inteiro" num evento com horário mantém a data e some com a hora.
+- No modo dia inteiro, o campo vira um `<input type="date">` (só a data); no modo horário, segue o par início/fim de antes.
+
+No caminho do save, dia inteiro vai como **data crua** ("YYYY-MM-DD") com fim **exclusivo** (dia seguinte) — é o formato que o Google aceita. Antes, o `TaskForm` mandava ISO sempre, então **editar um evento de dia inteiro por ele convertia o evento para horário fixo** (e o `EventPopover` não mandava horário nenhum, então a conversão era impossível).
+
+**Também corrigido um bug de exibição:** o popover mostrava a data errada em evento de dia inteiro — *"quinta-feira, 14 de dezembro"* para um evento do dia 15. `format(new Date(task.startTime))` entende "2026-12-15" como meia-noite **UTC**, que em São Paulo é 21h do dia anterior. Agora a data de dia inteiro é montada em UTC ao meio-dia (`src/components/calendar/eventDate.ts`), o mesmo princípio do `getTaskGridDateKey()` que a grade do calendário já usava. O `TaskForm` tinha o mesmo drift nos campos de hora.
+
+**Arquivos novos:** `src/components/calendar/eventDate.ts` (`formatarDataDoEvento()`, `toLocalDatetimeInput()`) · `tests/event-date.test.mjs` (7 testes)
+**Arquivos modificados:** `src/components/calendar/EventPopover.tsx` (toggle de tipo, data de dia inteiro, `dateLabel` pelo helper) · `src/components/tasks/TaskForm.tsx` (toggle de tipo, save no formato certo, `toLocalDatetimeValue` com dia inteiro)
+
+**Verificação:** `npx tsc --noEmit` limpo · `npm run build` OK · `npm run test:secretaria` → **106/106**. O payload exato que a UI monta foi testado **contra o Google real** (criar → converter → apagar): dia inteiro → `09:00–10:00` e o inverso, com título, descrição, local, convidados e `colorId` preservados; editar sem mexer na hora **não** converte. Os escopos de recorrência foram conferidos: "esta" converte só a ocorrência escolhida, "todas" converte a série inteira. A renderização foi verificada no SSR (página temporária, já removida): o toggle aparece nos dois formatos, o input de data vem com o valor certo e os campos de hora somem no modo dia inteiro.
+
+**Um bug pré-existente encontrado (não corrigido):** no escopo "seguintes", a série nova perde o `COUNT` da RRULE e vira recorrência infinita — o `originalRRule` remove `COUNT=` e `UNTIL=`. Acontece igual numa edição de horário comum, sem conversão de formato, então **não é regressão desta sessão**. Fica anotado aqui.
+
+**Pendente:** a captura por voz detecta `isAllDay` (o parser da Claude devolve o campo), mas o `TaskForm` ignorava — criava o evento com horário mesmo assim. O toggle novo resolve isso, mas convém conferir o fluxo de voz a partir do formulário.
+
+---
+
 ### 2026-11-27 — Local do evento e movimentação entre agendas pelo MCP
 
 **O que foi feito:** duas coisas que faltavam no Flow.

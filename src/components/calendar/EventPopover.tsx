@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { format } from "date-fns";
-import { ptBR } from "date-fns/locale";
 import { CalendarOption, FlowTask, TaskDelegate, UpdateTaskInput } from "@/types/task";
 import { computeDaysOpen, agingBadgeColor, categoryLetters } from "@/lib/aging";
 import { Pillar } from "@/types/task";
@@ -10,6 +9,8 @@ import { suggestFreeSlots } from "@/components/calendar/calendarLayout";
 import { formatGoogleRecurrence } from "@/lib/recurrence-format";
 import { DEFAULT_REMINDER_MINUTES, REMINDER_OPTIONS, formatReminderLead } from "@/lib/reminder";
 import { normalizeDelegateName } from "@/lib/delegation";
+import { formatarDataDoEvento, toLocalDatetimeInput } from "@/components/calendar/eventDate";
+import { shiftDateKey } from "@/lib/timezone";
 
 export interface EventAnchorPoint {
   x: number;
@@ -78,8 +79,11 @@ export function EventPopover({
   const [description, setDescription] = useState(task.description ?? "");
   const [location, setLocation] = useState(task.location ?? "");
   const descriptionRef = useRef<HTMLTextAreaElement>(null);
-  const [startTime, setStartTime] = useState(toLocalDatetime(task.startTime));
-  const [endTime, setEndTime] = useState(toLocalDatetime(task.endTime));
+  const [startTime, setStartTime] = useState(toLocalDatetimeInput(task.startTime, task.isAllDay));
+  const [endTime, setEndTime] = useState(toLocalDatetimeInput(task.endTime, task.isAllDay));
+  // Formato do evento: dia inteiro ou horário fixo. Começa como o evento é
+  // hoje e muda quando o usuário troca o toggle.
+  const [isAllDay, setIsAllDay] = useState(task.isAllDay);
   const [calendarId, setCalendarId] = useState(task.calendarId ?? "primary");
   const [editIsImportant, setEditIsImportant] = useState(task.isImportant ?? false);
   const [editTag, setEditTag] = useState<"O" | "E" | "D" | null>(
@@ -195,12 +199,43 @@ export function EventPopover({
     }
   }
 
+  /**
+   * Troca o evento entre dia inteiro e horário fixo.
+   *
+   * O horário do `datetime-local` é local (sem fuso); o `toISOString` do
+   * save converte. Quando vem de dia inteiro, não há hora — o padrão é 09:00
+   * às 10:00, que é o que a pessoa quer ao marcar "colocar às 9".
+   */
+  function handleAllDayToggle(novoIsAllDay: boolean) {
+    if (novoIsAllDay === isAllDay) return;
+    setIsAllDay(novoIsAllDay);
+    if (novoIsAllDay) {
+      // Vira dia inteiro: a data é a mesma, a hora some.
+      const data = startTime.slice(0, 10);
+      setStartTime(`${data}T00:00`);
+      setEndTime(`${data}T00:00`);
+    } else {
+      // Vira horário fixo: 09:00 às 10:00 na mesma data.
+      const data = startTime.slice(0, 10);
+      setStartTime(`${data}T09:00`);
+      setEndTime(`${data}T10:00`);
+    }
+  }
+
+  /** Muda a data de um evento de dia inteiro. */
+  function handleAllDayDateChange(data: string) {
+    if (!data) return;
+    setStartTime(`${data}T00:00`);
+    setEndTime(`${data}T00:00`);
+  }
+
   useEffect(() => {
     setTitle(task.title);
     setDescription(task.description ?? "");
-    setStartTime(toLocalDatetime(task.startTime));
-    setEndTime(toLocalDatetime(task.endTime));
     setLocation(task.location ?? "");
+    setStartTime(toLocalDatetimeInput(task.startTime, task.isAllDay));
+    setEndTime(toLocalDatetimeInput(task.endTime, task.isAllDay));
+    setIsAllDay(task.isAllDay);
     setCalendarId(task.calendarId ?? "primary");
     setEditIsImportant(task.isImportant ?? false);
     setEditTag(task.category === "operational" ? "O" : task.category === "strategic" ? "E" : task.isDelegable ? "D" : null);
@@ -317,9 +352,9 @@ export function EventPopover({
     width: "min(480px, calc(100vw - 24px))",
   } as const;
 
-  const dateLabel = task.startTime
-    ? format(new Date(task.startTime), "EEEE, d 'de' MMMM", { locale: ptBR })
-    : "";
+  // Evento de dia inteiro tem a data como literal — formatá-la por `new Date()`
+  // escorrega pro dia anterior em São Paulo. O helper monta a data em UTC.
+  const dateLabel = formatarDataDoEvento(task.startTime, task.isAllDay);
   const timeLabel = task.isAllDay
     ? "Dia inteiro"
     : `${format(new Date(task.startTime), "HH:mm")} - ${format(new Date(task.endTime), "HH:mm")}`;
@@ -422,7 +457,16 @@ export function EventPopover({
     if (task.isRecurring && !editRecurring) {
       updates.removeRecurrence = true;
     }
-    if (!task.isAllDay) {
+    // Formato do evento. O Google **recusa** PATCH que troca o formato
+    // (dia inteiro ↔ horário fixo) — a conversão exige PUT, que o
+    // `updateEvent` faz sozinho quando o PATCH é recusado.
+    if (isAllDay) {
+      // Dia inteiro: data crua ("YYYY-MM-DD") e fim **exclusivo** (dia
+      // seguinte), como o Google espera.
+      const data = startTime.slice(0, 10);
+      updates.startTime = data;
+      updates.endTime = shiftDateKey(data, 1);
+    } else {
       updates.startTime = new Date(startTime).toISOString();
       updates.endTime = new Date(endTime).toISOString();
     }
@@ -471,7 +515,7 @@ export function EventPopover({
 
   function handleSaveInlineEdit() {
     if (!title.trim()) { setError("Digite um título"); return; }
-    if (!task.isAllDay && new Date(endTime) <= new Date(startTime)) {
+    if (!isAllDay && new Date(endTime) <= new Date(startTime)) {
       setError("Fim deve ser após início");
       return;
     }
@@ -928,7 +972,42 @@ export function EventPopover({
                   ))}
                 </div>
               </div>
-              {!task.isAllDay && (
+              {/* Dia inteiro × horário fixo — o toggle converte o evento.
+                  O Google recusa PATCH que troca o formato, mas o `updateEvent`
+                  refaz com PUT quando isso acontece. */}
+              <div>
+                <label className="text-xs text-[#9aa0a6] mb-1.5 block">Tipo</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {([
+                    { value: false, label: "Horário fixo" },
+                    { value: true, label: "Dia inteiro" },
+                  ] as const).map(({ value, label }) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => handleAllDayToggle(value)}
+                      className={`py-2 rounded-xl text-xs font-medium transition-colors
+                        ${isAllDay === value
+                          ? "bg-[#8ab4f8] text-[#202124]"
+                          : "bg-[#2a2b2e] text-[#bdc1c6] hover:text-[#e8eaed] border border-[#3c4043]"}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {isAllDay && (
+                <div className="min-w-0">
+                  <label className="text-xs text-[#9aa0a6] mb-1.5 block">Data</label>
+                  <input
+                    type="date"
+                    value={startTime.slice(0, 10)}
+                    onChange={(e) => handleAllDayDateChange(e.target.value)}
+                    className="w-full min-w-0 bg-[#2a2b2e] text-[#e8eaed] rounded-xl px-2 py-2 text-[11px] sm:text-sm border border-[#3c4043] focus:outline-none focus:ring-2 focus:ring-[#8ab4f8] appearance-none"
+                  />
+                </div>
+              )}
+              {!isAllDay && (
                 <>
                   <div>
                     <label className="text-xs text-[#9aa0a6] mb-1.5 block">Duração rápida</label>
@@ -986,8 +1065,9 @@ export function EventPopover({
                 className="w-full bg-[#2a2b2e] text-[#e8eaed] rounded-xl px-3 py-2 text-sm border border-[#3c4043] focus:outline-none focus:ring-2 focus:ring-[#8ab4f8]"
                 placeholder="Local — endereço, sala, prédio"
               />
-              {/* Repetir — eventos com horário; para recorrentes o toggle encerra a repetição */}
-              {!task.isAllDay && (
+              {/* Repetir — o toggle de recorrência acompanha o formato escolhido
+                  (dia inteiro também pode repetir). */}
+              {!isAllDay && (
                 <div>
                   <div className="flex items-center justify-between">
                     <button
@@ -1473,12 +1553,4 @@ export function EventPopover({
       )}
     </div>
   );
-}
-
-function toLocalDatetime(iso: string): string {
-  try {
-    return format(new Date(iso), "yyyy-MM-dd'T'HH:mm");
-  } catch {
-    return "";
-  }
 }
