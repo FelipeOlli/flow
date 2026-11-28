@@ -68,6 +68,32 @@ o segundo é a marcação de "isso pode ser delegado".
 segmentado da interface — pedir os dois na mesma chamada devolve erro 400
 explicando que é para escolher uma das duas tags.
 
+### Converter entre dia inteiro e horário fixo
+
+Um evento no Google Calendar é de **dia inteiro** (só a data, sem hora) ou
+**horário fixo**. O `atualizar_evento` converte os dois com `dia_inteiro`:
+
+```jsonc
+// dia inteiro -> horário fixo às 09:00
+{ "id": "...", "hora_inicio": "09:00" }
+
+// horário fixo -> dia inteiro
+{ "id": "...", "dia_inteiro": true }
+```
+
+- `hora_inicio` numa chamada já converte pra horário fixo (o fim fica 1 hora
+  depois, ou no `hora_fim` informado).
+- `dia_inteiro: true` vira dia inteiro — a data vem do `data` informado, ou
+  do dia em que o evento já está. O fim é **exclusivo** (dia seguinte), como
+  o Google espera.
+- `dia_inteiro: false` exige `hora_inicio`: num evento de dia inteiro não há
+  hora a preservar, então a chamada devolve 400 explicando isso.
+- `dia_inteiro: true` é **mutuamente exclusivo** com `hora_inicio`/`hora_fim` —
+  dia inteiro não tem hora.
+
+O `escopo` vale como nos demais edits: `"esta"` (padrão) mexe só naquela
+ocorrência da série, `"todas"` mexe na série inteira.
+
 ```bash
 export FLOW_API_URL="https://flow.sitecnologia.tec.br"
 export FLOW_API_TOKEN="<token de leitura>"

@@ -14,6 +14,7 @@ import {
 import {
   diffDateKeysInDays,
   getDateKeyInTimeZone,
+  getTaskGridDateKey,
   getTimePartsInTimeZone,
   getUtcRangeForDateKey,
   shiftDateKey,
@@ -305,6 +306,7 @@ function normalizarEntrada<T extends object>(body: unknown): T {
     lembrete_minutos: "lembreteMinutos",
     recorrencia: "recorrencia",
     agenda_destino: "agendaDestino",
+    dia_inteiro: "diaInteiro",
   };
   const saida: Record<string, unknown> = {};
   for (const [chave, valor] of Object.entries(bruto)) {
@@ -354,7 +356,8 @@ function validaExclusividadeTags(
  * Monta o par início/fim do evento.
  *
  * Sem `horaInicio`, é um evento de dia inteiro: o Google espera o fim
- * **exclusivo** (o dia seguinte).
+ * **exclusivo** (o dia seguinte) e a data crua "YYYY-MM-DD" — não um
+ * `dateTime`. Com hora, é um ISO com offset.
  */
 function montarHorarios(
   data: string,
@@ -526,6 +529,13 @@ export async function atualizarEvento(
   const importante = mapaBooleano(input.importante, "importante");
   const categoria = validaCategoria(input.categoria);
   validaExclusividadeTags(categoria, delegavel);
+  if (input.diaInteiro === true && (input.horaInicio !== undefined || input.horaFim !== undefined)) {
+    throw new HttpError(
+      400,
+      "`diaInteiro: true` e `horaInicio`/`horaFim` são mutuamente exclusivos — " +
+        "dia inteiro não tem hora."
+    );
+  }
 
   const existente = await getEventFromAnyCalendar(ctx.accessToken, id);
   if (!existente || !agendaPermitida(ctx, existente.calendarId)) {
@@ -556,14 +566,44 @@ export async function atualizarEvento(
   // setEventDelegate, mais abaixo — o updateEvent não cobre esse campo).
 
   // Data/hora: sem hora informada, mantém a hora original do evento.
-  if (input.data || input.horaInicio || input.horaFim) {
-    const inicioOriginal = new Date(existente.startTime);
-    const dataOriginal = getDateKeyInTimeZone(inicioOriginal, ctx.timeZone);
-    const horaOriginal = getTimePartsInTimeZone(inicioOriginal, ctx.timeZone);
+  //
+  // A data de um evento de DIA INTEIRO é literal ("2026-12-15"), não um
+  // instante — `new Date("2026-12-15")` é meia-noite UTC, que em São Paulo
+  // cai no dia ANTERIOR. Por isso o prefixo cru, como o `getTaskGridDateKey`
+  // faz pelo mesmo motivo.
+  //
+  // `diaInteiro` converte o evento entre dia inteiro e horário fixo — o
+  // Google recusa PATCH que troca o formato (vira PUT no `updateEvent`).
+  if (input.data || input.horaInicio || input.horaFim || input.diaInteiro !== undefined) {
+    const dataOriginal = getTaskGridDateKey(
+      existente.startTime,
+      existente.isAllDay,
+      ctx.timeZone
+    );
     const data = input.data ?? dataOriginal;
-    const hora =
-      input.horaInicio ??
-      `${String(horaOriginal.hour).padStart(2, "0")}:${String(horaOriginal.minute).padStart(2, "0")}`;
+
+    // Hora original: só existe se o evento já tem horário — evento de dia
+    // inteiro não tem hora nenhuma pra preservar.
+    let hora: string | undefined;
+    if (input.horaInicio !== undefined) {
+      hora = input.horaInicio;
+    } else if (!existente.isAllDay) {
+      const horaOriginal = getTimePartsInTimeZone(new Date(existente.startTime), ctx.timeZone);
+      hora = `${String(horaOriginal.hour).padStart(2, "0")}:${String(horaOriginal.minute).padStart(2, "0")}`;
+    }
+
+    // `diaInteiro: true` ignora a hora (dia inteiro não tem hora). Com
+    // `false`, a hora é obrigatória — senão o evento ficaria sem horário.
+    // (A exclusividade `diaInteiro: true` × `horaInicio` já foi validada
+    // no topo, antes de qualquer chamada ao Google.)
+    if (input.diaInteiro === true) {
+      hora = undefined;
+    } else if (input.diaInteiro === false && hora === undefined) {
+      throw new HttpError(
+        400,
+        "Para converter o evento pra horário fixo, informe `horaInicio` (ex.: \"09:00\")."
+      );
+    }
 
     const { startTime, endTime } = montarHorarios(data, hora, input.horaFim, undefined, ctx.timeZone);
     updates.startTime = startTime;

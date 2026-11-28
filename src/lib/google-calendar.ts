@@ -699,6 +699,58 @@ export async function getEventFromAnyCalendar(
   return null;
 }
 
+/** Data crua "YYYY-MM-DD" — o formato que o Google usa pra evento de dia inteiro. */
+function ehDataISO(valor: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(valor.trim());
+}
+
+/**
+ * Monta o par start/end no formato que o Google espera.
+ *
+ * Evento de dia inteiro usa `date` (data crua, sem hora); com horário, usa
+ * `dateTime` + `timeZone`. Mandar `dateTime` pra um evento de dia inteiro (ou
+ * o contrário) é recusado pelo Google com "Invalid start time.".
+ *
+ * O formato é definido pelo **início**: o fim acompanha. Um dia inteiro tem
+ * fim exclusivo (dia seguinte).
+ */
+function montarStartEnd(
+  inicio: string,
+  fim: string,
+  timeZone: string
+): { start: calendar_v3.Schema$EventDateTime; end: calendar_v3.Schema$EventDateTime } {
+  if (ehDataISO(inicio)) {
+    return {
+      start: { date: inicio.trim() },
+      end: ehDataISO(fim) ? { date: fim.trim() } : { date: shiftDateKey(inicio.trim(), 1) },
+    };
+  }
+  return { start: { dateTime: inicio, timeZone }, end: { dateTime: fim, timeZone } };
+}
+
+/**
+ * O Google recusa PATCH que troca o formato do evento (dia inteiro ↔ horário
+ * fixo) com 400 "Invalid start time." / "Invalid end time." — o corpo do
+ * patch entra em conflito com o `start.date`/`end.date` que já estão gravados.
+ */
+function ehErroDeFormato(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const e = err as {
+    message?: string;
+    errors?: { message?: string }[];
+    response?: { data?: { error?: { message?: string; errors?: { message?: string }[] } } };
+  };
+  const candidatos = [
+    e.response?.data?.error?.message,
+    e.response?.data?.error?.errors?.[0]?.message,
+    e.errors?.[0]?.message,
+    e.message,
+  ];
+  return candidatos.some(
+    (msg) => typeof msg === "string" && /invalid (start|end) time/i.test(msg)
+  );
+}
+
 export async function updateEvent(
   accessToken: string,
   eventId: string,
@@ -720,6 +772,16 @@ export async function updateEvent(
     if (updates.description !== undefined) body.description = updates.description;
     // Location vazia limpa o campo no Google — por isso não vira undefined.
     if (updates.location !== undefined) body.location = updates.location.trim();
+    // Evento de dia inteiro usa `date` (sem hora); com horário, `dateTime`.
+    // Enviar `dateTime` pra um evento de dia inteiro (ou o contrário) é
+    // recusado pelo Google — ver `montarStartEnd`.
+    if (startISO !== undefined && endISO !== undefined) {
+      Object.assign(body, montarStartEnd(startISO, endISO, timeZone));
+    } else if (startISO !== undefined) {
+      body.start = ehDataISO(startISO) ? { date: startISO.trim() } : { dateTime: startISO, timeZone };
+    } else if (endISO !== undefined) {
+      body.end = ehDataISO(endISO) ? { date: endISO.trim() } : { dateTime: endISO, timeZone };
+    }
     if (updates.attendees !== undefined) body.attendees = updates.attendees.map((email) => ({ email }));
     if (updates.recurrence !== undefined) body.recurrence = updates.recurrence;
     return body;
@@ -734,7 +796,33 @@ export async function updateEvent(
     targetId: string,
     requestBody: calendar_v3.Schema$Event
   ): Promise<FlowTask> {
-    const { data } = await calendar.events.patch({ calendarId, eventId: targetId, requestBody });
+    let data: calendar_v3.Schema$Event;
+
+    try {
+      ({ data } = await calendar.events.patch({ calendarId, eventId: targetId, requestBody }));
+    } catch (err) {
+      // O Google **recusa** PATCH que troca o formato do evento (dia inteiro ↔
+      // horário fixo) com "Invalid start time." — não dá pra converter por
+      // patch parcial. A conversão exige PUT, que substitui o evento inteiro,
+      // então o corpo atual precisa ser reenviado junto.
+      if (!ehErroDeFormato(err)) throw err;
+
+      const { data: atual } = await calendar.events.get({ calendarId, eventId: targetId });
+      ({ data } = await calendar.events.update({
+        calendarId,
+        eventId: targetId,
+        requestBody: { ...atual, ...requestBody },
+      }));
+    }
+
+    return aplicarLembrete(targetId, data);
+  }
+
+  /** Grava o lembrete num patch separado (merge do extendedProperties.private). */
+  async function aplicarLembrete(
+    targetId: string,
+    data: calendar_v3.Schema$Event
+  ): Promise<FlowTask> {
     if (updates.reminderMinutes === undefined) return mapEvent(data, calendarId);
     const patched = await patchPrivateProps(calendar, calendarId, targetId, {
       flowReminderMinutes: serializeReminder(updates.reminderMinutes)!,
@@ -845,20 +933,29 @@ export async function updateEvent(
   });
 
   // Duration from original series
+  const masterEhDiaInteiro = !master.start?.dateTime;
   const masterStartMs = new Date(master.start?.dateTime ?? master.start?.date ?? originalStart).getTime();
   const masterEndMs = new Date(master.end?.dateTime ?? master.end?.date ?? originalStart).getTime();
   const durationMs = masterEndMs - masterStartMs;
 
+  // A nova série nasce no formato pedido (dia inteiro ou com horário).
+  const novoComecaEmData = updates.startTime !== undefined
+    ? ehDataISO(updates.startTime)
+    : masterEhDiaInteiro;
+
   const newStart = updates.startTime ?? instance.start?.dateTime ?? originalStart;
   const newEnd = updates.endTime ?? (() => {
+    // Dia inteiro: o fim é exclusivo (dia seguinte), em data crua.
+    if (novoComecaEmData) return shiftDateKey(newStart, 1);
     const d = new Date(new Date(newStart).getTime() + durationMs);
     return d.toISOString();
   })();
 
   const newEventBody: calendar_v3.Schema$Event = {
     summary: updates.title !== undefined ? updates.title : (master.summary ?? ""),
-    start: { dateTime: newStart, timeZone },
-    end: { dateTime: newEnd, timeZone },
+    // A série nova nasce no mesmo formato da original: dia inteiro (`date`)
+    // ou horário (`dateTime`).
+    ...montarStartEnd(newStart, newEnd, timeZone),
     recurrence: updates.recurrence ?? originalRRule,
     attendees: updates.attendees !== undefined
       ? updates.attendees.map((email) => ({ email }))

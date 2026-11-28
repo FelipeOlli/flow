@@ -474,3 +474,187 @@ test("POST /eventos com local cria o evento com o local", async () => {
   assert.equal(body.evento.link_virtual, undefined);
   await apagarNoGoogle(body.evento.id, body.evento.agenda_id);
 });
+
+// ---------------------------------------------------------------------------
+// Conversão entre dia inteiro e horário fixo.
+//
+// O Google recusa PATCH que troca o formato do evento ("Invalid start time."),
+// então a conversão tem que passar por PUT — o `updateEvent` detecta a troca
+// e reescreve o evento inteiro. Estes testes travam esse comportamento.
+// ---------------------------------------------------------------------------
+
+test("evento de dia inteiro vira horário fixo com horaInicio", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "teste de conversão", data: "2026-12-15" },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  assert.equal(criado.body.evento.dia_inteiro, true);
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+
+  const conv = await api(`/api/secretaria/eventos/${encodeURIComponent(criado.body.evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { horaInicio: "09:00" },
+  });
+  assert.equal(conv.status, 200, JSON.stringify(conv.body));
+  assert.equal(conv.body.evento.dia_inteiro, false);
+  // A data não pode escorregar pro dia anterior (drift de UTC).
+  assert.equal(conv.body.evento.dia, "2026-12-15", JSON.stringify(conv.body.evento));
+  assert.equal(conv.body.evento.inicio, "2026-12-15T09:00:00-03:00", JSON.stringify(conv.body.evento));
+  await apagarNoGoogle(conv.body.evento.id, conv.body.evento.agenda_id);
+});
+
+test("evento de horário fixo vira dia inteiro com diaInteiro", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "teste de conversão inversa", data: "2026-12-15", horaInicio: "10:00", horaFim: "11:00" },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  assert.equal(criado.body.evento.dia_inteiro, false);
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+
+  const conv = await api(`/api/secretaria/eventos/${encodeURIComponent(criado.body.evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { diaInteiro: true },
+  });
+  assert.equal(conv.status, 200, JSON.stringify(conv.body));
+  assert.equal(conv.body.evento.dia_inteiro, true);
+  assert.equal(conv.body.evento.dia, "2026-12-15", JSON.stringify(conv.body.evento));
+  // Fim exclusivo: o Google conta o dia inteiro até o dia seguinte.
+  assert.equal(conv.body.evento.fim, "2026-12-16", JSON.stringify(conv.body.evento));
+  await apagarNoGoogle(conv.body.evento.id, conv.body.evento.agenda_id);
+});
+
+test("conversão preserva título, descrição e local", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo: "teste de conversão com campos",
+      data: "2026-12-15",
+      descricao: "descrição original",
+      local: "Rua de Teste, 123 — Sala 4",
+    },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+
+  const conv = await api(`/api/secretaria/eventos/${encodeURIComponent(criado.body.evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { horaInicio: "09:00" },
+  });
+  assert.equal(conv.status, 200, JSON.stringify(conv.body));
+  assert.equal(conv.body.evento.titulo, "teste de conversão com campos");
+  assert.equal(conv.body.evento.descricao, "descrição original");
+  assert.equal(conv.body.evento.local, "Rua de Teste, 123 — Sala 4");
+  await apagarNoGoogle(conv.body.evento.id, conv.body.evento.agenda_id);
+});
+
+test("diaInteiro false sem horaInicio responde 400", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "teste de conversão inválida", data: "2026-12-15" },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+
+  const conv = await api(`/api/secretaria/eventos/${encodeURIComponent(criado.body.evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { diaInteiro: false },
+  });
+  assert.equal(conv.status, 400, JSON.stringify(conv.body));
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+});
+
+test("conversão de recorrente com escopo esta", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo: "teste de recorrente",
+      data: "2026-12-15",
+      recorrencia: ["RRULE:FREQ=WEEKLY;COUNT=3"],
+    },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  assert.equal(criado.body.evento.dia_inteiro, true);
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+
+  const conv = await api(`/api/secretaria/eventos/${encodeURIComponent(criado.body.evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { horaInicio: "09:00", escopo: "esta" },
+  });
+  assert.equal(conv.status, 200, JSON.stringify(conv.body));
+  assert.equal(conv.body.evento.dia_inteiro, false);
+  assert.equal(conv.body.evento.dia, "2026-12-15", JSON.stringify(conv.body.evento));
+  await apagarNoGoogle(conv.body.evento.id, conv.body.evento.agenda_id);
+});
+
+test("conversão de recorrente com escopo todas", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo: "teste de recorrente todas",
+      data: "2026-12-15",
+      recorrencia: ["RRULE:FREQ=WEEKLY;COUNT=3"],
+    },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+
+  const conv = await api(`/api/secretaria/eventos/${encodeURIComponent(criado.body.evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { horaInicio: "09:00", escopo: "todas" },
+  });
+  assert.equal(conv.status, 200, JSON.stringify(conv.body));
+  assert.equal(conv.body.evento.dia_inteiro, false);
+  assert.equal(conv.body.evento.dia, "2026-12-15", JSON.stringify(conv.body.evento));
+  await apagarNoGoogle(conv.body.evento.id, conv.body.evento.agenda_id);
+});
+
+test("PATCH aceita snake_case em dia_inteiro", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "teste snake case", data: "2026-12-15", horaInicio: "10:00", horaFim: "11:00" },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+
+  const conv = await api(`/api/secretaria/eventos/${encodeURIComponent(criado.body.evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { dia_inteiro: true },
+  });
+  assert.equal(conv.status, 200, JSON.stringify(conv.body));
+  assert.equal(conv.body.evento.dia_inteiro, true);
+  await apagarNoGoogle(conv.body.evento.id, conv.body.evento.agenda_id);
+});
+
+test("diaInteiro true com horaInicio responde 400", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "teste de exclusividade", data: "2026-12-15" },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+
+  const conv = await api(`/api/secretaria/eventos/${encodeURIComponent(criado.body.evento.id)}`, {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { diaInteiro: true, horaInicio: "09:00" },
+  });
+  assert.equal(conv.status, 400, JSON.stringify(conv.body));
+  await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+});

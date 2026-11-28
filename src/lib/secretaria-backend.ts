@@ -142,6 +142,14 @@ export interface ParamsAtualizarEvento {
   data?: string;
   horaInicio?: string;
   horaFim?: string;
+  /**
+   * Converte o evento entre dia inteiro e horário fixo.
+   *
+   * `true` = dia inteiro (a data vem de `data`; o fim é exclusivo, dia
+   * seguinte). `false` = horário fixo (a hora vem de `horaInicio`).
+   * Exclusivo com `horaInicio`/`horaFim`.
+   */
+  diaInteiro?: boolean;
   descricao?: string;
   /** Local físico do evento (endereço). String vazia limpa. */
   local?: string;

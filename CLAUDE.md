@@ -358,6 +358,32 @@ Manter as últimas 10 sessões. Sessões mais antigas podem ser condensadas em u
 
 ## 6. Última Sessão
 
+### 2026-11-27 (b) — Converter evento de dia inteiro pra horário fixo (MCP)
+
+**O que foi feito:** o Flow não conseguia converter um evento de dia inteiro pra horário fixo — o `atualizar_evento` com `hora_inicio` devolvia **500**, e a única saída era apagar o evento e recriá-lo.
+
+A causa raiz não era o Flow, era o Google: **`events.patch` recusa trocar o formato do evento.** Um evento de dia inteiro tem `start.date` (`"2026-12-15"`, data literal); mandar `start.dateTime` no PATCH dá **400 *"Invalid start time."*** — e o inverso também. Só o `events.update` (PUT) aceita a conversão. Três mudanças:
+
+1. **`updateEvent` tenta o PATCH e, só no erro de formato, refaz com PUT.** O caminho comum continua sendo uma chamada só (sem GET extra em toda edição). O PUT substitui o evento inteiro, então o corpo atual é reenviado junto (`{...atual, ...requestBody}`) — sem isso, título, descrição, local, convidados e `extendedProperties.private` (as marcações do Flow) seriam apagados.
+2. **`montarStartEnd()` monta o par start/end no formato certo** — `date` pra dia inteiro, `dateTime` + `timeZone` pra horário. O `buildRequestBody` usava `dateTime` sempre.
+3. **Corrigido o drift de data.** `new Date("2026-12-15")` é meia-noite **UTC** — em São Paulo, 21h do dia anterior. O `atualizarEvento` lia a data do evento de dia inteiro por esse caminho, então converter pra 09:00 jogava o evento no dia errado. Agora usa `getTaskGridDateKey()`, que devolve o prefixo cru (o mesmo motivo pelo qual ele existe).
+
+Também entrou o parâmetro **`dia_inteiro`** na `atualizar_evento` (MCP) e `diaInteiro` na API REST: `true` vira dia inteiro, `false` vira horário fixo (exige `hora_inicio`, senão 400 — um evento de dia inteiro não tem hora a preservar). Exclusivo com `hora_inicio`/`hora_fim`.
+
+**Arquivos modificados:** `src/lib/google-calendar.ts` (`montarStartEnd()`, `ehDataISO()`, `ehErroDeFormato()`, `patchAndMap` com fallback pro PUT, `thisAndFollowing` com o formato da série nova) · `src/lib/secretaria-service.ts` (`diaInteiro` + `getTaskGridDateKey` + validação de exclusividade) · `src/lib/secretaria-backend.ts` (`diaInteiro` no contrato) · `src/lib/secretaria-mcp.ts` (schema, prévia e descrição de `dia_inteiro`) · `tests/secretaria.test.mjs` (8 novos) · `CLAUDE.md`
+
+**Verificação:** `npx tsc --noEmit` limpo · `npm run build` OK · `npm run test:secretaria` → **99/99**. O comportamento foi conferido **contra a API real do Google** (criar → converter → apagar, evento descartável na agenda principal): o PATCH com `dateTime` num evento de dia inteiro dá 400 *"Invalid start time."*; o PUT com o corpo mesclado preserva título, descrição, local, convidados, `colorId` e `extendedProperties.private`; funciona em instância de série (vira exceção só daquela ocorrência). E conferido **end-to-end pelo protocolo MCP** (initialize → `tools/call`): dia inteiro → `09:00–10:00` e de volta → dia inteiro, com a data correta.
+
+**Decisões:**
+- **Fallback no erro, não GET antecipado.** Descobrir o formato atual exigiria um GET antes de todo patch — latência e custo em toda edição. O PATCH primeiro mantém o caminho comum intacto; só a conversão paga o GET+PUT extra.
+- **O PUT mescla o corpo atual.** Ele substitui o evento inteiro; sem reenviar os campos, a conversão apagaria os dados do evento. Era o detalhe que faria a "solução" parecer que funciona e na verdade corrompe.
+- **`diaInteiro` explícito, em vez de overloaded.** Converter pra dia inteiro não tem como ser inferido ("sem hora" já significa "manter a hora original" na edição). Um parâmetro explícito deixa a intenção clara e dá erro 400 no conflito, em vez de precedência silenciosa.
+- **A conversão com `escopo` mantém a semântica dos outros edits** ("esta" = só aquela ocorrência, "todas" = a série inteira) — testado nos dois.
+
+**Pendente:** nada — a conversão na tela entrou na sessão seguinte (ver "2026-11-27 (c)").
+
+---
+
 ### 2026-11-27 — Local do evento e movimentação entre agendas pelo MCP
 
 **O que foi feito:** duas coisas que faltavam no Flow.

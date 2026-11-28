@@ -525,6 +525,8 @@ export function criarServidorSecretaria(
         "Altera um evento existente (título, data, hora, descrição, local, lembrete, pilar, " +
         "categoria, tag delegável, destaque, responsável) ou o move para outra agenda " +
         "(`agenda_destino`) ou marca como concluído. " +
+        "Também converte o evento entre dia inteiro e horário fixo: use `dia_inteiro` " +
+        "(true = dia inteiro, false = horário fixo com `hora_inicio`). " +
         "IMPORTANTE: chame em duas etapas — primeiro SEM `confirmar` para mostrar ao " +
         "usuário o que vai mudar, e só depois que o usuário autorizar, chame de novo " +
         "com `confirmar: true`. " +
@@ -538,6 +540,15 @@ export function criarServidorSecretaria(
         data: z.string().optional().describe("Nova data (YYYY-MM-DD)."),
         hora_inicio: z.string().optional().describe("Nova hora de início (HH:MM)."),
         hora_fim: z.string().optional().describe("Nova hora de término (HH:MM)."),
+        dia_inteiro: z
+          .boolean()
+          .optional()
+          .describe(
+            "Converte o evento entre dia inteiro e horário fixo. " +
+              "true = dia inteiro (a data vem de `data`; o fim é o dia seguinte). " +
+              "false = horário fixo (a hora vem de `hora_inicio`). " +
+              "Exclusivo com `hora_inicio`/`hora_fim`."
+          ),
         descricao: z.string().optional().describe("Nova descrição."),
         local: z.string().optional().describe("Novo local físico do evento (endereço, sala, prédio). String vazia limpa."),
         agenda_destino: z
@@ -575,6 +586,7 @@ export function criarServidorSecretaria(
           data: args.data,
           hora_inicio: args.hora_inicio,
           hora_fim: args.hora_fim,
+          dia_inteiro: args.dia_inteiro,
           descricao: args.descricao,
           local: args.local,
           agenda_destino: args.agenda_destino,
@@ -605,6 +617,7 @@ export function criarServidorSecretaria(
           data: args.data,
           horaInicio: args.hora_inicio,
           horaFim: args.hora_fim,
+          diaInteiro: args.dia_inteiro,
           descricao: args.descricao,
           local: args.local,
           agendaDestino: args.agenda_destino,
