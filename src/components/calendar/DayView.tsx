@@ -549,8 +549,6 @@ export function DayView({ tasks, currentDate, pendingIds, displayMode = "grid", 
   const listScrolledKeyRef = useRef<string>("");
   useEffect(() => {
     if (displayMode !== "list" || !isCurrentDay) return;
-    // Com concluídos de hoje o painel do topo tem prioridade — não rola até o "Agora".
-    if (completedTodayTasks.length > 0) return;
     const key = `${displayMode}|${currentDate.toISOString().slice(0, 10)}`;
     const scroll = () => {
       const sep = listNowSepRef.current;
@@ -566,7 +564,7 @@ export function DayView({ tasks, currentDate, pendingIds, displayMode = "grid", 
       }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayMode, isCurrentDay, currentDate, tasks.length, completedTodayTasks.length]);
+  }, [displayMode, isCurrentDay, currentDate, tasks.length]);
 
   // Global pointer events for drag
   useEffect(() => {
