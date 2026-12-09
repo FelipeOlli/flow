@@ -29,7 +29,7 @@ import { pushUndo, pushPending, getPending, deletePending, pushEventContext, pee
 import { handleConviteCallback, enviarListaDeConvites } from "./convites";
 import { formatDateBr, formatTimeRange, escapeHtml } from "./formatter";
 import { getValidAccessToken } from "@/lib/token-store";
-import { createEvent, getEventById, deleteEvent, markEventComplete } from "@/lib/google-calendar";
+import { createEvent, getEventFromAnyCalendar, deleteEvent, markEventComplete } from "@/lib/google-calendar";
 import { getDateKeyInTimeZone, shiftDateKey } from "@/lib/timezone";
 import type {
   TgUpdate,
@@ -148,8 +148,13 @@ async function handleMessage(msg: TgMessage): Promise<void> {
       let title = ref.title;
       if (!title) {
         try {
-          const ev = await getEventById(token, ref.eventId, ref.calendarId);
+          // O contexto do lembrete mora em memória no processo do cron; o
+          // webhook é outro bundle e não o enxerga. Sem a agenda real, o
+          // fallback "primary" concluiria a cópia errada do evento.
+          const ev = await getEventFromAnyCalendar(token, ref.eventId);
+          if (!ev) throw new Error("not found");
           title = ev.title;
+          ref.calendarId = ev.calendarId ?? ref.calendarId;
         } catch {
           await sendTelegramMessage("Não achei esse evento. Pode ter sido apagado.", { chatId });
           return;

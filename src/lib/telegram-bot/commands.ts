@@ -5,7 +5,7 @@ import {
   getEventsForDateKey,
   getEventsInRange,
   createEvent,
-  getEventById,
+  getEventFromAnyCalendar,
   markEventComplete,
   deleteEvent,
   listWritableCalendars,
@@ -226,7 +226,8 @@ async function resolveEventByIndexOrId(
     return { task: tasks[idx - 1], index: idx };
   }
   try {
-    const task = await getEventById(token, ref);
+    const task = await getEventFromAnyCalendar(token, ref);
+    if (!task) return "ID não encontrado. Use um índice (próximos 7 dias) ou ID Google válido.";
     return { task, index: -1 };
   } catch {
     return "ID não encontrado. Use um índice (próximos 7 dias) ou ID Google válido.";
@@ -326,7 +327,8 @@ export async function findEventsForTarget(
 ): Promise<FlowTask[]> {
   if (target.eventId) {
     try {
-      return [await getEventById(token, target.eventId)];
+      const achado = await getEventFromAnyCalendar(token, target.eventId);
+      return achado ? [achado] : [];
     } catch {
       return [];
     }
