@@ -98,6 +98,70 @@ export interface SecretariaBackend {
   // Escrita (Fase 4) — só liberado com o token de escrita.
   criarEvento(params: ParamsCriarEvento): Promise<{ evento: EventoSecretaria }>;
   atualizarEvento(params: ParamsAtualizarEvento): Promise<{ evento: EventoSecretaria }>;
+
+  // Cronograma em etapas do evento.
+  obterEtapas(params: { id: string }): Promise<PlanoSecretaria>;
+  definirEtapas(params: ParamsDefinirEtapas): Promise<PlanoSecretaria>;
+  acaoEtapa(params: ParamsAcaoEtapa): Promise<PlanoSecretaria & { sugerirDividir: boolean }>;
+}
+
+export type StatusEtapaSecretaria = "pendente" | "em_andamento" | "concluida" | "pulada";
+export type QuemFazEtapa = "usuario" | "delegado" | "visao";
+
+export interface EtapaSecretaria {
+  id: string;
+  titulo: string;
+  status: StatusEtapaSecretaria;
+  quem: QuemFazEtapa;
+  responsavel?: string;
+  /** YYYY-MM-DD */
+  previsto?: string;
+  minutos?: number;
+  adiamentos: number;
+  concluidaEm?: string;
+}
+
+/** Plano de um evento. `etapas` vazio = evento ainda sem cronograma. */
+export interface PlanoSecretaria {
+  eventoId: string;
+  meta?: string;
+  prazo?: string;
+  etapas: EtapaSecretaria[];
+  atualizadoEm?: string;
+  /** "3 de 7 etapas concluídas" */
+  progresso: string;
+  /** Único passo que deve aparecer no lembrete. */
+  proximoPasso: EtapaSecretaria | null;
+  /** Só quando há prazo/datas previstas. */
+  ritmo?: { esperado: number; real: number; atrasado: boolean };
+}
+
+export interface ParamsDefinirEtapas {
+  id: string;
+  /** `null` remove. */
+  meta?: string | null;
+  /** YYYY-MM-DD. `null` remove. */
+  prazo?: string | null;
+  /** Lista completa e ordenada — substitui o plano atual. */
+  etapas: Array<{
+    id?: string;
+    titulo: string;
+    status?: StatusEtapaSecretaria;
+    quem?: QuemFazEtapa;
+    responsavel?: string;
+    previsto?: string;
+    minutos?: number;
+    adiamentos?: number;
+    concluidaEm?: string;
+  }>;
+}
+
+export interface ParamsAcaoEtapa {
+  id: string;
+  etapaId: string;
+  acao: "concluir" | "pular" | "adiar" | "iniciar";
+  /** Só com `adiar` (YYYY-MM-DD). */
+  novaData?: string;
 }
 
 /** Alcance da alteração em evento recorrente. */

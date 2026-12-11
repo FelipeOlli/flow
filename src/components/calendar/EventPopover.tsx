@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { EtapasSection } from "./EtapasSection";
 import { format } from "date-fns";
 import { CalendarOption, FlowTask, TaskDelegate, UpdateTaskInput } from "@/types/task";
 import { computeDaysOpen, agingBadgeColor, categoryLetters } from "@/lib/aging";
@@ -784,6 +785,8 @@ export function EventPopover({
                   </p>
                 </div>
               )}
+
+              <EtapasSection eventId={task.id} />
 
               <div className="space-y-2">
                 <p className="text-xs uppercase tracking-wide text-[#9aa0a6]">Sua presença</p>

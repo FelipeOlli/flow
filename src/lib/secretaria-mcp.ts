@@ -5,8 +5,11 @@ import type {
   CategoriaEvento,
   Escopo,
   EventoSecretaria,
+  ParamsAcaoEtapa,
   ParamsAtualizarEvento,
   ParamsCriarEvento,
+  ParamsDefinirEtapas,
+  PlanoSecretaria,
   ParamsListarEmAberto,
   ParamsListarEventos,
   ParamsListarPorResponsavel,
@@ -50,7 +53,7 @@ export class FlowApiError extends Error {
 async function request<T>(
   caminho: string,
   params: Record<string, string | number | undefined> = {},
-  init?: { method?: "POST" | "PATCH"; body?: unknown; token?: string }
+  init?: { method?: "POST" | "PATCH" | "PUT"; body?: unknown; token?: string }
 ): Promise<T> {
   if (!API_TOKEN) {
     throw new FlowApiError(
@@ -189,7 +192,46 @@ export function criarBackendHttp(): SecretariaBackend {
         { method: "PATCH", body: corpo, token: WRITE_TOKEN }
       );
     },
+
+    obterEtapas: async (params) =>
+      request<PlanoSecretaria>(`/api/secretaria/eventos/${encodeURIComponent(params.id)}/etapas`),
+
+    definirEtapas: async (params: ParamsDefinirEtapas) => {
+      const { id, ...corpo } = params;
+      return request<PlanoSecretaria>(
+        `/api/secretaria/eventos/${encodeURIComponent(id)}/etapas`,
+        {},
+        { method: "PUT", body: corpo, token: WRITE_TOKEN }
+      );
+    },
+
+    acaoEtapa: async (params: ParamsAcaoEtapa) => {
+      const { id, ...corpo } = params;
+      return request<PlanoSecretaria & { sugerirDividir: boolean }>(
+        `/api/secretaria/eventos/${encodeURIComponent(id)}/etapas`,
+        {},
+        { method: "POST", body: corpo, token: WRITE_TOKEN }
+      );
+    },
   };
+}
+
+/** Texto curto do plano de etapas. */
+function formatarPlano(plano: PlanoSecretaria): string {
+  if (!plano.etapas.length) return "Este evento ainda não tem etapas.";
+  const icone = { pendente: "○", em_andamento: "◐", concluida: "✓", pulada: "↷" } as const;
+  const linhas = [
+    plano.progresso + (plano.meta ? ` · meta: ${plano.meta}` : "") + (plano.prazo ? ` · prazo: ${plano.prazo}` : ""),
+    ...plano.etapas.map(
+      (e) =>
+        `${icone[e.status]} ${e.titulo}${e.previsto ? ` (${e.previsto})` : ""}` +
+        (e.quem === "delegado" && e.responsavel ? ` — com ${e.responsavel}` : e.quem === "visao" ? " — Visão faz" : "") +
+        `  [id: ${e.id}]`
+    ),
+  ];
+  if (plano.ritmo?.atrasado) linhas.push(`⚠ Abaixo do ritmo: ${plano.ritmo.real} de ${plano.ritmo.esperado} etapas esperadas.`);
+  linhas.push(plano.proximoPasso ? `Próximo passo: ${plano.proximoPasso.titulo}` : "Sem passos abertos.");
+  return linhas.join("\n");
 }
 
 /** Texto curto de um evento, pro Claude ler sem parsear JSON. */
@@ -631,6 +673,132 @@ export function criarServidorSecretaria(
           escopo: args.escopo as Escopo | undefined,
         });
         return resposta({ evento }, `Atualizado ✓ ${formatarEvento(evento)}`);
+      } catch (e) {
+        return erro(e);
+      }
+    }
+  );
+
+  // ───────────────────────── Etapas do evento ─────────────────────────
+
+  server.registerTool(
+    "etapas_evento",
+    {
+      title: "Etapas de um evento",
+      description:
+        "Traz o cronograma em etapas de um evento: meta, prazo, cada etapa com status e data prevista, " +
+        "progresso e o PRÓXIMO PASSO. No lembrete e na cobrança, mostre ao usuário só o `proximoPasso`, " +
+        "nunca a lista inteira. Evento sem plano devolve `etapas` vazio.",
+      inputSchema: {
+        id: z.string().min(1).describe("Id do evento."),
+      },
+    },
+    async ({ id }) => {
+      try {
+        const plano = await dados.obterEtapas({ id });
+        return resposta({ plano }, formatarPlano(plano));
+      } catch (e) {
+        return erro(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "definir_etapas",
+    {
+      title: "Definir etapas de um evento",
+      description:
+        "Grava o cronograma de um evento (substitui o plano inteiro: mande a lista completa e ordenada). " +
+        "Cada etapa é um passo físico e pequeno, com verbo de ação, cabendo em ~15 min. " +
+        "`quem`: usuario | delegado (com `responsavel`) | visao. " +
+        "Com `prazo`, distribua as `previsto` de trás pra frente e deixe folga antes dele. " +
+        "Para mudar o status de uma etapa só, prefira `acao_etapa`. " +
+        "IMPORTANTE: chame primeiro SEM `confirmar` para mostrar o plano ao usuário; só grave com `confirmar: true` depois que ele aprovar.",
+      inputSchema: {
+        id: z.string().min(1).describe("Id do evento."),
+        meta: z.string().optional().describe("Resultado esperado — define quando o evento está concluído."),
+        prazo: z.string().optional().describe("Data de conclusão (YYYY-MM-DD)."),
+        etapas: z
+          .array(
+            z.object({
+              id: z.string().optional().describe("Id da etapa existente (mantém o histórico). Omita em etapa nova."),
+              titulo: z.string().min(1).describe("Passo concreto, começando com verbo."),
+              status: z.enum(["pendente", "em_andamento", "concluida", "pulada"]).optional(),
+              quem: z.enum(["usuario", "delegado", "visao"]).optional(),
+              responsavel: z.string().optional().describe("Nome de quem tem a etapa (quem = delegado)."),
+              previsto: z.string().optional().describe("Data prevista (YYYY-MM-DD)."),
+              minutos: z.number().int().positive().optional().describe("Esforço estimado."),
+              adiamentos: z.number().int().min(0).optional(),
+            })
+          )
+          .describe("Lista completa e ordenada das etapas."),
+        confirmar: z.boolean().optional().describe("Gravar de verdade. Só true depois do usuário aprovar."),
+      },
+    },
+    async (args) => {
+      if (!podeEscrever) return semPermissao;
+      if (!args.confirmar) {
+        const linhas = [
+          `Vou gravar ${args.etapas.length} etapa(s) no evento ${args.id}:`,
+          ...(args.meta ? [`• meta: ${args.meta}`] : []),
+          ...(args.prazo ? [`• prazo: ${args.prazo}`] : []),
+          ...args.etapas.map((e, i) => `${i + 1}. ${e.titulo}${e.previsto ? ` (${e.previsto})` : ""}`),
+          "",
+          "Confirme para eu gravar.",
+        ];
+        return { content: [{ type: "text" as const, text: linhas.join("\n") }] };
+      }
+      try {
+        const plano = await dados.definirEtapas({
+          id: args.id,
+          meta: args.meta,
+          prazo: args.prazo,
+          etapas: args.etapas,
+        });
+        return resposta({ plano }, `Gravado ✓\n${formatarPlano(plano)}`);
+      } catch (e) {
+        return erro(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "acao_etapa",
+    {
+      title: "Concluir, pular ou adiar uma etapa",
+      description:
+        "Atualiza uma etapa: `concluir` (usuário respondeu \"feito\"), `pular`, `adiar` (opcionalmente com `nova_data`) " +
+        "ou `iniciar`. Devolve o progresso e o próximo passo; se `sugerirDividir` vier true (2º adiamento), " +
+        "proponha quebrar o passo em algo menor. Use depois que o usuário confirmar o que aconteceu.",
+      inputSchema: {
+        id: z.string().min(1).describe("Id do evento."),
+        etapa_id: z.string().min(1).describe("Id da etapa (campo `id` em `etapas_evento`)."),
+        acao: z.enum(["concluir", "pular", "adiar", "iniciar"]),
+        nova_data: z.string().optional().describe("Só com `adiar`: nova data prevista (YYYY-MM-DD)."),
+        confirmar: z.boolean().optional().describe("Gravar de verdade. Só true depois do usuário confirmar."),
+      },
+    },
+    async (args) => {
+      if (!podeEscrever) return semPermissao;
+      if (!args.confirmar) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Vou marcar a etapa ${args.etapa_id} do evento ${args.id} como: ${args.acao}${args.nova_data ? ` (para ${args.nova_data})` : ""}.\n\nConfirme para eu gravar.`,
+            },
+          ],
+        };
+      }
+      try {
+        const r = await dados.acaoEtapa({
+          id: args.id,
+          etapaId: args.etapa_id,
+          acao: args.acao,
+          novaData: args.nova_data,
+        });
+        const aviso = r.sugerirDividir ? "\n⚠ Adiada 2 vezes: sugira dividir o passo em algo menor." : "";
+        return resposta({ plano: r, sugerirDividir: r.sugerirDividir }, `Feito ✓\n${formatarPlano(r)}${aviso}`);
       } catch (e) {
         return erro(e);
       }

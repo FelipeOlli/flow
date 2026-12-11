@@ -21,6 +21,8 @@ import {
   zonedDateTimeToUtc,
 } from "@/lib/timezone";
 import { HttpError } from "@/lib/secretaria-route";
+import { aplicarAcao, lerPlano, normalizarPlano, progresso, proximoPasso, ritmo, salvarPlano } from "@/lib/etapas";
+import type { PlanoEtapas } from "@/lib/etapas";
 import { extractErrorStatus } from "@/lib/migration";
 import { getValidAccessToken } from "@/lib/token-store";
 import { normalizeText } from "@/lib/text";
@@ -30,8 +32,11 @@ import type {
   CategoriaEvento,
   Escopo,
   EventoSecretaria,
+  ParamsAcaoEtapa,
   ParamsAtualizarEvento,
   ParamsCriarEvento,
+  ParamsDefinirEtapas,
+  PlanoSecretaria,
   ParamsListarEmAberto,
   ParamsListarEventos,
   ParamsListarPorResponsavel,
@@ -274,6 +279,9 @@ export function criarBackendDireto(agendasPermitidas?: string[] | null): Secreta
     listarEventoPorId: async (params) => listarEventoPorId(await ctx(), params),
     criarEvento: async (params) => criarEvento(await ctx(), params),
     atualizarEvento: async (params) => atualizarEvento(await ctx(), params),
+    obterEtapas: async (params) => obterEtapas(await ctx(), params),
+    definirEtapas: async (params) => definirEtapas(await ctx(), params),
+    acaoEtapa: async (params) => acaoEtapa(await ctx(), params),
   };
 }
 
@@ -307,6 +315,8 @@ function normalizarEntrada<T extends object>(body: unknown): T {
     recorrencia: "recorrencia",
     agenda_destino: "agendaDestino",
     dia_inteiro: "diaInteiro",
+    etapa_id: "etapaId",
+    nova_data: "novaData",
   };
   const saida: Record<string, unknown> = {};
   for (const [chave, valor] of Object.entries(bruto)) {
@@ -706,4 +716,75 @@ export async function atualizarEvento(
   }
 
   return { evento: toSecretariaEvent(task, ctx.timeZone) };
+}
+
+// ────────────────────────────── Etapas do evento ──────────────────────────────
+
+/** 404 se o evento não existe ou está fora das agendas da chave. */
+async function exigirEventoVisivel(ctx: SecretariaCtx, id: string): Promise<FlowTask> {
+  if (!id?.trim()) throw new HttpError(400, "`id` é obrigatório");
+  const task = await getEventFromAnyCalendar(ctx.accessToken, id.trim());
+  if (!task || !agendaPermitida(ctx, task.calendarId)) {
+    throw new HttpError(404, "Evento não encontrado");
+  }
+  return task;
+}
+
+function montarPlano(ctx: SecretariaCtx, eventoId: string, plano: PlanoEtapas | null): PlanoSecretaria {
+  if (!plano) {
+    return { eventoId, etapas: [], progresso: "0 de 0 etapas concluídas", proximoPasso: null };
+  }
+  const hoje = getDateKeyInTimeZone(new Date(), ctx.timeZone);
+  const temDatas = plano.etapas.some((e) => e.previsto);
+  return {
+    ...plano,
+    progresso: progresso(plano).texto,
+    proximoPasso: proximoPasso(plano),
+    ritmo: temDatas ? ritmo(plano, hoje) : undefined,
+  };
+}
+
+export async function obterEtapas(ctx: SecretariaCtx, params: { id: string }): Promise<PlanoSecretaria> {
+  const task = await exigirEventoVisivel(ctx, params.id);
+  return montarPlano(ctx, task.id, lerPlano(task.id));
+}
+
+/** Substitui o plano inteiro (lista completa e ordenada). */
+export async function definirEtapas(ctx: SecretariaCtx, entrada: ParamsDefinirEtapas): Promise<PlanoSecretaria> {
+  const input = normalizarEntrada<ParamsDefinirEtapas>(entrada);
+  const task = await exigirEventoVisivel(ctx, input.id);
+  let plano: PlanoEtapas;
+  try {
+    plano = normalizarPlano(task.id, { meta: input.meta, prazo: input.prazo, etapas: input.etapas });
+  } catch (e) {
+    throw new HttpError(400, e instanceof Error ? e.message : "Plano inválido");
+  }
+  salvarPlano(plano);
+  return montarPlano(ctx, task.id, plano);
+}
+
+/** Concluir, pular, adiar ou iniciar uma etapa. */
+export async function acaoEtapa(
+  ctx: SecretariaCtx,
+  entrada: ParamsAcaoEtapa
+): Promise<PlanoSecretaria & { sugerirDividir: boolean }> {
+  const input = normalizarEntrada<ParamsAcaoEtapa>(entrada);
+  const task = await exigirEventoVisivel(ctx, input.id);
+  const atual = lerPlano(task.id);
+  if (!atual) throw new HttpError(404, "Este evento ainda não tem etapas");
+  if (!["concluir", "pular", "adiar", "iniciar"].includes(input.acao)) {
+    throw new HttpError(400, "`acao` deve ser concluir, pular, adiar ou iniciar");
+  }
+  try {
+    const { plano, sugerirDividir } = aplicarAcao(
+      atual,
+      input.etapaId,
+      input.acao === "adiar" ? { tipo: "adiar", novaData: input.novaData } : { tipo: input.acao }
+    );
+    salvarPlano(plano);
+    return { ...montarPlano(ctx, task.id, plano), sugerirDividir };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Ação inválida";
+    throw new HttpError(msg.includes("não encontrada") ? 404 : 400, msg);
+  }
 }

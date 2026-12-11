@@ -159,6 +159,7 @@ flow/
 - **Lembrete configurável por evento** (`src/lib/reminder.ts`): `reminderMinutes` no `FlowTask`/`CreateTaskInput`/`UpdateTaskInput`, persistido em `extendedProperties.private.flowReminderMinutes` (`"none"` = sem lembrete, ausente = default 5 min). Escolhido no `TaskForm` (criação) e no `EventPopover` (edição), com opções pré-definidas (5/10/15/30min, 1h/2h/1dia) + campo "Outro…" em minutos. **Não** usa o `reminders` nativo do Google — o gatilho é só do notifier do Flow, para não duplicar aviso.
 - **Gatilho por evento**: `sendDueNotifications()` busca eventos de hoje e amanhã (`shiftDateKey`) e dispara no minuto exato de `startTime - reminderMinutes` (janela ±1min, cron roda a cada minuto). Envia Web Push + Telegram simultaneamente. Evento sem `reminderMinutes` gravado usa o default de 5 min (comportamento antigo preservado).
 - **Telegram**: `src/lib/telegram.ts` — `sendTelegramMessage()` via fetch nativo, lê `TELEGRAM_BOT_TOKEN` e `TELEGRAM_CHAT_ID`. No-op silencioso se vars não configuradas. Funciona independente do Web Push (guards separados em `notifier.ts`).
+- **Contexto do lembrete é por processo**: `pushEventContext`/`peekEventContext` (`telegram-bot/undo.ts`) vivem em memória; o notifier (cron) e o webhook são bundles distintos e **não compartilham** esse mapa. O webhook nunca deve assumir `calendarId: "primary"` — resolver com `getEventFromAnyCalendar`.
 - **Cron de notificações**: a cada minuto em `cron.ts`, chama `sendDueNotifications()`. Exclui `isComplete`, `isCancelled`, `declined`. Erro 410/404 do push provider remove a subscription automaticamente.
 - **Chave pública em runtime**: `push-client.ts` faz `GET /api/push/vapid` para obter a chave — não depende de build-time env vars.
 
@@ -261,6 +262,13 @@ flow/
 - **Push compartilhado**: `sendPushNotification()` foi extraído de `notifier.ts` para `src/lib/push-notifier.ts` e é reusado pelos dois.
 - **Env**: `NOVOS_EVENTOS_JANELA_HORAS` (limitado a 14 dias), `NOVOS_EVENTOS_CONVITES_JANELA_DIAS` (padrão 90), `NOVOS_EVENTOS_AGENDAS_IGNORADAS` (padrão `feriado`), `NOVOS_EVENTOS_AVISAR_PROPRIOS` (`on` também avisa sobre eventos criados pelo próprio Felipe fora do Flow), `NOVOS_EVENTOS_ESTADO_FILE` (só dev).
 
+### Etapas do evento (cronograma, meta e prazo)
+- **Plano por evento em arquivo**: `/app/data/.etapas.json` (override `ETAPAS_FILE`), indexado pelo id do evento. **Não** vai em `extendedProperties.private`: o Google limita 1 KB por valor / 8 KB por evento e um plano com 7+ etapas estoura. Plano de ocorrência de série recorrente é por ocorrência (ids diferentes).
+- **Lógica pura + store** em `src/lib/etapas.ts` (sem imports do app): `normalizarPlano`, `proximoPasso`, `progresso`, `ritmo`, `aplicarAcao`. Status: pendente | em_andamento | concluida | pulada. `quem`: usuario | delegado | visao. Segundo adiamento do mesmo passo devolve `sugerirDividir`.
+- **Três portas, uma regra**: tela `GET/PUT/POST /api/etapas/[eventId]` (sessão NextAuth) · REST `GET/PUT/POST /api/secretaria/eventos/{id}/etapas` (PUT e POST exigem token de escrita) · MCP `etapas_evento`, `definir_etapas`, `acao_etapa` (escrita com `confirmar: true`). Evento fora das agendas da chave → 404.
+- **UI**: `EtapasSection.tsx` no modo leitura do `EventPopover` (progresso, próximo passo com Feito/Adiar/Pular, edição com reordenar/dividir).
+- **O "Visão" (WhatsApp/Telegram) não está neste repo**: o Flow só guarda e expõe o plano. Lembrete com "próximo passo" no Telegram do Flow ainda **não** foi ligado.
+
 ### UI
 - **Dark theme fixo**: Toda a UI usa paleta Google Material Dark (`#202124`, `#2a2b2e`, `#3c4043`, `#e8eaed`, `#9aa0a6`).
 - **Português brasileiro**: Todos os textos de UI, mensagens de erro, labels.
@@ -357,6 +365,41 @@ Manter as últimas 10 sessões. Sessões mais antigas podem ser condensadas em u
 ---
 
 ## 6. Última Sessão
+
+### 2026-12-11 — Etapas do evento: base no Flow (meta, prazo, cronograma)
+
+**O que foi feito:** base do documento "Flow: próximo passo e cronograma em etapas" (v1.1) no lado do Flow: plano por evento (meta, prazo, etapas com status/quem/data), progresso, ritmo e próximo passo; API para a tela e para a secretária; 3 ferramentas MCP; área de etapas no popover.
+
+**Arquivos novos:** `src/lib/etapas.ts` · `src/app/api/etapas/[eventId]/route.ts` · `src/app/api/secretaria/eventos/[id]/etapas/route.ts` · `src/components/calendar/EtapasSection.tsx` · `tests/etapas.test.mjs`
+**Arquivos modificados:** `src/lib/secretaria-backend.ts` · `src/lib/secretaria-service.ts` · `src/lib/secretaria-mcp.ts` · `src/components/calendar/EventPopover.tsx` · `.gitignore` · `CLAUDE.md`
+
+**Verificação:** `tsc` limpo · `npm run build` OK · `npm run test:secretaria` → 114/114 (8 novos). **Não testado**: a tela no navegador e as rotas contra o Google real.
+
+**Decisões:** arquivo em vez de `extendedProperties` (limite 8 KB); sem `any`; escrita no MCP exige `confirmar`.
+
+**Pendente:** lembrete/cobrança do Telegram do Flow mostrando só o próximo passo; meta/prazo/etapas no `TaskForm` (criação); `proximo_passo` no `detalhe_evento`; resumo 8h30 com delegadas; tudo do lado do Visão.
+
+---
+
+### 2026-12-09 — Bot do Telegram concluía o evento na agenda errada
+
+**O que foi feito:** ao responder "feito" a um lembrete no Telegram, o evento era concluído na agenda `primary` em vez da agenda de origem (ex.: TI CF Contabilidade). Causa: o contexto do lembrete (`pushEventContext`, em memória) é gravado no processo do cron (bundle do `instrumentation.ts`), e o webhook roda em outra cópia do módulo e não o enxerga. Sem contexto, `resolveEventRef` caía em `calendarId: "primary"`. Agora, sem contexto, a agenda vem de `getEventFromAnyCalendar`. `/concluir <id>` e a busca por id do NLP (`findEventsForTarget`) também deixaram de usar `getEventById` na agenda principal.
+
+**Arquivos modificados:** `src/lib/telegram-bot/index.ts` · `src/lib/telegram-bot/commands.ts`
+
+**Verificação:** `npx tsc --noEmit` limpo · build de produção OK no EasyPanel · produção no commit `0089388`. Auditoria só de leitura (120 dias) não achou concluído em agenda errada nem evento duplicado entre agendas; os 21 concluídos no primário são convites da Yasmim (legítimos). **Não testado** o clique real no Telegram após o deploy.
+
+**Decisões:**
+- Descartado mexer no `markEventComplete`/MCP/tela: todos já usam `events.patch` com o `calendarId` de origem; `patch` não troca evento de agenda.
+- Não migrei nada: a auditoria não achou o que migrar.
+
+**Pendente:**
+1. Conferir no Telegram: responder "feito" a um lembrete de evento da TI CF e ver que fica na TI CF.
+2. Risco latente: `getEventFromAnyCalendar` devolve o primeiro acerto; se o mesmo id existir em duas agendas (convite com cópia no primário), pode escolher a cópia errada.
+3. `TaskList.tsx` é código morto e manda `isComplete` sem `calendarId`.
+4. `next.config.mjs` usa `serverExternalPackages`, que o Next 14.2.29 não reconhece (o nome no 14 é `experimental.serverComponentsExternalPackages`); o build avisa em todo deploy.
+
+---
 
 ### 2026-11-27 (b) — Converter evento de dia inteiro pra horário fixo (MCP)
 
