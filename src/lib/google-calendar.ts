@@ -834,6 +834,11 @@ export async function updateEvent(
     const { data: instance } = await calendar.events.get({ calendarId, eventId });
     const masterId = instance.recurringEventId ?? eventId;
     const { data: master } = await calendar.events.get({ calendarId, eventId: masterId });
+    if (!agendaOrganizaEvento(master)) {
+      throw new Error(
+        "Esta agenda é só convidada do evento: só quem organizou pode encerrar a repetição."
+      );
+    }
     const originalStart =
       instance.originalStartTime?.dateTime ??
       instance.originalStartTime?.date ??
@@ -1533,6 +1538,14 @@ export async function moverEventoParaAgenda(
   return mapEvent(novaSerie, toCalendarId, destino?.nome ?? "", destino?.cor ?? "#4285f4");
 }
 
+/**
+ * `organizer.self` = o organizador é o dono DESTA agenda. Sem organizer, a agenda
+ * é a dona. Só o organizador consegue alterar a RRULE da série.
+ */
+function agendaOrganizaEvento(event: calendar_v3.Schema$Event): boolean {
+  return !event.organizer || event.organizer.self === true;
+}
+
 export async function deleteEvent(
   accessToken: string,
   eventId: string,
@@ -1556,6 +1569,13 @@ export async function deleteEvent(
 
   // thisAndFollowing: truncate the series at originalStartTime - 1s
   const { data: master } = await calendar.events.get({ calendarId, eventId: masterId });
+
+  // Convidado não pode encurtar a série: o Google aceita o patch da RRULE e ignora
+  // em silêncio. O que ele permite é tirar a série inteira desta agenda.
+  if (!agendaOrganizaEvento(master)) {
+    await calendar.events.delete({ calendarId, eventId: masterId });
+    return;
+  }
   const originalStart = instance.originalStartTime?.dateTime ?? instance.originalStartTime?.date ?? instance.start?.dateTime ?? instance.start?.date;
   if (!originalStart) {
     await calendar.events.delete({ calendarId, eventId });
