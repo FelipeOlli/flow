@@ -425,6 +425,76 @@ test("POST /eventos recusa categoria desconhecida", async () => {
   assert.match(body.erro, /categoria/i);
 });
 
+// ─────────────────────── Recorrência e duração (validação) ───────────────────────
+
+test("POST /eventos recusa duração inválida", async () => {
+  const { status, body } = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "não deve criar", data: "2026-12-01", horaInicio: "09:00", duracao_minutos: -5 },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /duracao/i);
+});
+
+test("POST /eventos recusa frequência desconhecida", async () => {
+  const { status, body } = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "não deve criar", data: "2026-12-01", recorrencia: { frequencia: "horaria" } },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /frequencia/i);
+});
+
+test("POST /eventos recusa ate e vezes juntos", async () => {
+  const { status, body } = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo: "não deve criar",
+      data: "2026-12-01",
+      recorrencia: { frequencia: "diaria", ate: "2026-12-10", vezes: 3 },
+    },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /exclusivos/i);
+});
+
+test("POST /eventos recusa dias_semana fora da frequência semanal", async () => {
+  const { status, body } = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo: "não deve criar",
+      data: "2026-12-01",
+      recorrencia: { frequencia: "mensal", dias_semana: ["seg"] },
+    },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /semanal/i);
+});
+
+test("PATCH /eventos/{id} recusa duração com horaFim", async () => {
+  const { status, body } = await api("/api/secretaria/eventos/qualquer-id", {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { duracao_minutos: 30, horaFim: "10:00" },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /duracao/i);
+});
+
+test("PATCH /eventos/{id} recusa recorrencia e remover_recorrencia juntos", async () => {
+  const { status, body } = await api("/api/secretaria/eventos/qualquer-id", {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { recorrencia: { frequencia: "diaria" }, remover_recorrencia: true },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /exclusivos/i);
+});
+
 // ─────────────────────── Local e movimentação de agenda ───────────────────────
 
 test("PATCH /eventos/{id} recusa agenda de destino inexistente", async () => {
@@ -657,4 +727,79 @@ test("diaInteiro true com horaInicio responde 400", async () => {
   });
   assert.equal(conv.status, 400, JSON.stringify(conv.body));
   await apagarNoGoogle(criado.body.evento.id, criado.body.evento.agenda_id);
+});
+
+// ─────────────────────── Recorrência e duração (Google real) ───────────────────────
+
+test("cria série semanal com duração e depois muda a duração", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo: "teste recorrência + duração",
+      data: "2026-12-15",
+      hora_inicio: "21:00",
+      duracao_minutos: 90,
+      recorrencia: { frequencia: "semanal", dias_semana: ["ter"], vezes: 3 },
+    },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  const ev = criado.body.evento;
+  try {
+    assert.equal(ev.recorrente, true);
+    assert.equal((new Date(ev.fim) - new Date(ev.inicio)) / 60000, 90);
+
+    const alt = await api(`/api/secretaria/eventos/${encodeURIComponent(ev.id)}`, {
+      token: WRITE_TOKEN,
+      method: "PATCH",
+      body: { duracao_minutos: 30, escopo: "todas" },
+    });
+    assert.equal(alt.status, 200, JSON.stringify(alt.body));
+    assert.equal((new Date(alt.body.evento.fim) - new Date(alt.body.evento.inicio)) / 60000, 30);
+  } finally {
+    await apagarNoGoogle(ev.id, ev.agenda_id);
+  }
+});
+
+test("mudar só a hora mantém a duração original", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "teste duração preservada", data: "2026-12-16", hora_inicio: "09:00", hora_fim: "09:45" },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  const ev = criado.body.evento;
+  try {
+    const alt = await api(`/api/secretaria/eventos/${encodeURIComponent(ev.id)}`, {
+      token: WRITE_TOKEN,
+      method: "PATCH",
+      body: { hora_inicio: "14:00" },
+    });
+    assert.equal(alt.status, 200, JSON.stringify(alt.body));
+    assert.equal((new Date(alt.body.evento.fim) - new Date(alt.body.evento.inicio)) / 60000, 45);
+  } finally {
+    await apagarNoGoogle(ev.id, ev.agenda_id);
+  }
+});
+
+test("evento avulso vira recorrente pelo PATCH", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "teste vira recorrente", data: "2026-12-17", hora_inicio: "10:00" },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  const ev = criado.body.evento;
+  assert.equal(ev.recorrente, false);
+  try {
+    const alt = await api(`/api/secretaria/eventos/${encodeURIComponent(ev.id)}`, {
+      token: WRITE_TOKEN,
+      method: "PATCH",
+      body: { recorrencia: { frequencia: "diaria", ate: "2026-12-19" } },
+    });
+    assert.equal(alt.status, 200, JSON.stringify(alt.body));
+    assert.equal(alt.body.evento.recorrente, true);
+  } finally {
+    await apagarNoGoogle(ev.id, ev.agenda_id);
+  }
 });

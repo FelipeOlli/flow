@@ -129,6 +129,7 @@ flow/
 ### Google Calendar
 - **`minAccessRole: "reader"`** em `listCalendarEntries`: A migração usa `reader` (não `writer`) para enxergar todos os calendários, incluindo os compartilhados como `ti@cfcontabilidade.com`. Não reverter para `writer`.
 - **`singleEvents: true`** em todas as listagens: Eventos recorrentes são expandidos individualmente.
+- **Série recorrente em agenda só convidada**: o Google aceita o `patch` da RRULE vindo de quem não organiza (`organizer.self` ausente) mas **ignora em silêncio** — não dá pra encurtar a série. `agendaOrganizaEvento()` (`google-calendar.ts`): no `deleteEvent` com "seguintes", convidado remove a **série inteira** daquela agenda (decidido com o Felipe, perde o histórico); `removeRecurrence` como convidado lança erro.
 - **Completion via extended properties + colorId**: `flowCompleted: "true"` em `extendedProperties.private` + `colorId: "2"` (verde). A cor original é salva em `flowOriginalColorId` para restauração ao desmarcar.
 - **All-day events usam `date` prefix** (não `dateTime`): Evita UTC drift em fusos como America/Sao_Paulo. `getTaskGridDateKey()` extrai o prefixo literal da string.
 
@@ -178,6 +179,8 @@ flow/
 - **Testes**: `npm run test:secretaria` — sobe o dev server com token de teste e exercita cada endpoint (token ausente/inválido, filtros, paginação, 400/404, portão de escrita, validação das tags). 91 testes, sem dependência nova (runner nativo do Node). Inclui `tests/movimentacao.test.mjs` (estratégia de movimentação, lógica pura, sem I/O).
 - **Escrita (Fase 4)**: `POST /api/secretaria/eventos` e `PATCH /api/secretaria/eventos/{id}` — `titulo`, `data`, `horaInicio`, `horaFim`, `duracaoMinutos`, `agenda`, `descricao`, `local`, `agendaDestino`, `lembreteMinutos`, `pilar`, `categoria`, `delegavel`, `importante`, `responsavel`, `convidados`, `recorrencia`, `acao`. Exigem `FLOW_API_WRITE_TOKEN`.
 - **`local` na escrita = endereço físico** (grava no `location` do Google). String vazia limpa o campo.
+- **Recorrência na escrita** (`recorrencia`, MCP e REST): objeto `{ frequencia: diaria|semanal|mensal|anual, intervalo, dias_semana, ate, vezes, rrule }` — o serviço monta a RRULE (`montarRecorrencia()` em `secretaria-service.ts`). Lista crua (`["RRULE:..."]`) também é aceita. `ate` × `vezes` exclusivos; `dias_semana` só com semanal; `rrule` crua ignora os outros campos. `UNTIL` segue o tipo do início: data crua em dia inteiro, fim do dia **no fuso do app** em UTC em evento com hora. No `atualizar`, a recorrência é um `updateEvent` próprio com escopo `all` (atinge a série; transforma avulso em recorrente) — separado do patch geral pra não levar título/hora pra série toda. `remover_recorrencia: true` = esta ocorrência vira a última.
+- **Duração na escrita** (`duracao_minutos`): no `criar`, alternativa a `horaFim`; no `atualizar`, muda o fim mantendo o início. Sem duração nem `horaFim`, **mudar a hora mantém a duração original** (antes caía em 1h). Exclusivo com `horaFim` e `diaInteiro: true`; em evento de dia inteiro exige `horaInicio`.
 - **D/O/E são um slot só** (como o controle segmentado do popover): `categoria` (operacional/estrategico) e `delegavel` (tag D) são **mutuamente exclusivos**. `categoria` + `delegavel: true` na mesma chamada → 400, não sobrescrita silenciosa. Escolher a categoria desliga o D; marcar o D limpa a categoria. `importante` (estrela) é independente das três.
 - **Validação**: valor não-booleano em `delegavel`/`importante` → 400 (não é ignorado em silêncio). Categoria fora do enum → 400 (antes, uma categoria inválida era apagada sem aviso).
 
@@ -365,6 +368,20 @@ Manter as últimas 10 sessões. Sessões mais antigas podem ser condensadas em u
 ---
 
 ## 6. Última Sessão
+
+### 2026-12-18 — Série recorrente não saía ao excluir "este e os seguintes"
+
+**O que foi feito:** "START Professional" (semanal, TI CF) continuava na agenda após excluir as ocorrências futuras. Causa: a TI CF é só **convidada** (organizador `cfcontabilidadeioliveira@gmail.com`); o Google aceita o patch da RRULE com `UNTIL` mas ignora, e o Flow reportava sucesso. Agora, como convidado, "seguintes" apaga a série inteira da agenda; "desligar Repetir" como convidado dá erro. Removidas da TI CF (direto no Google, `sendUpdates: none`) as séries **START Professional** e **Lead Professional**.
+
+**Arquivos modificados:** `src/lib/google-calendar.ts` (`agendaOrganizaEvento()`, `deleteEvent`, `removeRecurrence` no `updateEvent`) · `CLAUDE.md`
+
+**Verificação:** `npx tsc --noEmit` limpo · séries confirmadas no Google sem ocorrências futuras. **Não testado** pela tela; sem commit/deploy.
+
+**Decisões:** opção "remover a série inteira" (o Google não deixa convidado truncar) em vez de apagar ocorrências uma a uma ou recusar.
+
+**Pendente:** commit + deploy; o erro do `removeRecurrence` aparece como falha genérica na UI; edição "seguintes" (`updateEvent`) como convidado tem o mesmo problema silencioso de RRULE.
+
+---
 
 ### 2026-12-11 — Etapas do evento: base no Flow (meta, prazo, cronograma)
 
@@ -1127,34 +1144,9 @@ O script `mcp/aplica-delegavel.mjs` faz o passo 3 pelo mesmo caminho que o Claud
 
 ---
 
-### 2026-06-12
-
-**O que foi feito:**
-
-1. **Opção de encerrar recorrência ao editar** — Toggle "Repetir" agora aparece para eventos recorrentes no modo edição do `EventPopover` (já estava ligado). Desligar + salvar: trunca a RRULE da master com `UNTIL` inclusivo na ocorrência aberta — ela vira a última, as passadas e seus dados são mantidos, as futuras removidas. Novo campo `removeRecurrence?: boolean` em `UpdateTaskInput`. `updateEvent` trata o `removeRecurrence` antes da lógica de scope normal. O salvar pula o dialog de scope de edição nesse caso (não se aplica).
-
-2. **Ícone de recorrência no header do popover** — Removida a seção "RECORRÊNCIA" do modo leitura. Ícone de repeat (↺) adicionado ao lado do ícone de convidados no título, visível apenas quando `isRecurring`. Ambos os ícones reduzidos de `w-5` para `w-4`.
-
-3. **Fix: evento duplicado ao recusar convite** — `showHiddenInvitations: true` fazia o mesmo convite aparecer em múltiplos calendários (original + cópia sombra no calendário pessoal). `fetchAllCalendarsEvents` refatorado: coleta eventos brutos de todos os calendários, agrupa por `iCalUID` antes de mapear. Regra de dedup: vence a cópia com status RSVP mais específico (`declined=4 > tentative=3 > accepted=2 > needsAction=1 > ausente=0`). Isso garante que a cópia sombra do calendário pessoal (que reflete o RSVP com precisão) prevaleça sobre a cópia do calendário compartilhado (que pode não atualizar o `selfResponseStatus` após RSVP).
-
-**Arquivos modificados:**
-- `src/types/task.ts` — `removeRecurrence?: boolean` em `UpdateTaskInput`
-- `src/lib/google-calendar.ts` — `updateEvent` com `removeRecurrence`; `fetchAllCalendarsEvents` com dedup por `iCalUID` + prioridade de status RSVP
-- `src/components/calendar/EventPopover.tsx` — toggle Repetir para recorrentes; ícone de recorrência no título; remoção da seção Recorrência
-
-**Decisões tomadas:**
-- `UNTIL` inclusivo (sem `-1s`) no truncamento de recorrência via `removeRecurrence` — a ocorrência atual é a última da série
-- Dedup por `iCalUID` com prioridade de status RSVP em vez de "preferir não-declined" — o status RSVP é refletido com precisão na cópia sombra do calendário pessoal, não na cópia do calendário compartilhado
-- Ícone de recorrência no título do popover ao invés de seção dedicada — mais compacto e consistente com o ícone de convidados
-
-**Próximos passos:** redeploy no EasyPanel para entrar em produção.
-
----
-
----
-
 ## 7. Histórico de Sessões Anteriores
 
+- **2026-06-12** — Encerrar recorrência ao editar (`removeRecurrence`, UNTIL inclusivo); ícone de recorrência no popover; dedup de convites por `iCalUID` com prioridade de RSVP.
 - **2026-06-11 (s4)** — Fix: eventos de convite não apareciam (`showHiddenInvitations: true`); migração exclui `declined`.
 - **2026-06-11 (s3)** — Scope dialog para RSVP em recorrentes (este/seguintes/todos); divisão visual 12h na Lista.
 - **2026-06-11 (s2)** — Voz IA v2 (prompt enriquecido, FAB sparkle, endpoint em 2 fases); métricas de dias em aberto por `startTime`; escopo este/seguintes/todos na edição de recorrentes; divisão visual 12h no calendário.

@@ -37,6 +37,7 @@ import type {
   ParamsCriarEvento,
   ParamsDefinirEtapas,
   PlanoSecretaria,
+  RecorrenciaSimples,
   ParamsListarEmAberto,
   ParamsListarEventos,
   ParamsListarPorResponsavel,
@@ -315,6 +316,7 @@ function normalizarEntrada<T extends object>(body: unknown): T {
     recorrencia: "recorrencia",
     agenda_destino: "agendaDestino",
     dia_inteiro: "diaInteiro",
+    remover_recorrencia: "removerRecorrencia",
     etapa_id: "etapaId",
     nova_data: "novaData",
   };
@@ -395,6 +397,98 @@ function montarHorarios(
   }
 
   return { startTime: start.toISOString(), endTime: end.toISOString() };
+}
+
+/** Duração em minutos: inteiro positivo, até 7 dias. Inválido é 400, não ignorado. */
+function validaDuracao(valor: unknown): number | undefined {
+  if (valor === undefined || valor === null) return undefined;
+  if (typeof valor !== "number" || !Number.isInteger(valor) || valor <= 0 || valor > 7 * 24 * 60) {
+    throw new HttpError(400, "`duracaoMinutos` deve ser um inteiro positivo (em minutos, até 7 dias).");
+  }
+  return valor;
+}
+
+const FREQ_RRULE: Record<string, string> = {
+  diaria: "DAILY",
+  semanal: "WEEKLY",
+  mensal: "MONTHLY",
+  anual: "YEARLY",
+};
+const DIA_RRULE: Record<string, string> = {
+  dom: "SU", seg: "MO", ter: "TU", qua: "WE", qui: "TH", sex: "FR", sab: "SA",
+};
+const LINHA_RECORRENCIA = /^(RRULE|EXRULE|RDATE|EXDATE)[:;]/i;
+
+/**
+ * Converte a recorrência do payload nas linhas que o Google espera.
+ *
+ * `UNTIL` precisa do mesmo tipo do início: data crua em dia inteiro; em
+ * evento com hora, o fim do dia **no fuso do app** em UTC — `T235959Z`
+ * cortaria a última ocorrência de um evento noturno em São Paulo.
+ */
+function montarRecorrencia(
+  valor: RecorrenciaSimples | string[] | undefined,
+  diaInteiro: boolean,
+  timeZone: string
+): string[] | undefined {
+  if (valor === undefined || valor === null) return undefined;
+
+  if (Array.isArray(valor)) {
+    const linhas = valor.map((l) => String(l).trim()).filter(Boolean);
+    if (!linhas.length || linhas.some((l) => !LINHA_RECORRENCIA.test(l))) {
+      throw new HttpError(400, "`recorrencia` em lista deve ter linhas RRULE/EXDATE (ex.: \"RRULE:FREQ=WEEKLY;BYDAY=MO\").");
+    }
+    return linhas;
+  }
+  if (typeof valor !== "object") throw new HttpError(400, "`recorrencia` inválida.");
+
+  const bruto = valor as RecorrenciaSimples & { dias_semana?: unknown };
+  if (bruto.rrule?.trim()) {
+    const regra = bruto.rrule.trim().replace(/^RRULE:/i, "");
+    if (!/FREQ=/i.test(regra)) throw new HttpError(400, "`rrule` precisa de FREQ (ex.: \"FREQ=MONTHLY;BYDAY=2TU\").");
+    return [`RRULE:${regra}`];
+  }
+
+  const freq = bruto.frequencia ? FREQ_RRULE[bruto.frequencia] : undefined;
+  if (!freq) throw new HttpError(400, "`recorrencia.frequencia` deve ser diaria, semanal, mensal ou anual.");
+  const partes = [`FREQ=${freq}`];
+
+  if (bruto.intervalo !== undefined) {
+    if (!Number.isInteger(bruto.intervalo) || bruto.intervalo < 1) {
+      throw new HttpError(400, "`recorrencia.intervalo` deve ser inteiro ≥ 1.");
+    }
+    if (bruto.intervalo > 1) partes.push(`INTERVAL=${bruto.intervalo}`);
+  }
+
+  const dias = (bruto.diasSemana ?? bruto.dias_semana) as unknown;
+  if (dias !== undefined) {
+    if (!Array.isArray(dias) || !dias.length || dias.some((d) => !DIA_RRULE[String(d).toLowerCase()])) {
+      throw new HttpError(400, "`recorrencia.dias_semana` aceita dom, seg, ter, qua, qui, sex, sab.");
+    }
+    if (freq !== "WEEKLY") throw new HttpError(400, "`dias_semana` só vale com frequência semanal.");
+    partes.push(`BYDAY=${dias.map((d) => DIA_RRULE[String(d).toLowerCase()]).join(",")}`);
+  }
+
+  if (bruto.ate !== undefined && bruto.vezes !== undefined) {
+    throw new HttpError(400, "`recorrencia.ate` e `recorrencia.vezes` são exclusivos — use um ou outro.");
+  }
+  if (bruto.ate !== undefined) {
+    if (!isDateKeyParam(bruto.ate)) throw new HttpError(400, "`recorrencia.ate` deve ser YYYY-MM-DD.");
+    if (diaInteiro) {
+      partes.push(`UNTIL=${bruto.ate.replace(/-/g, "")}`);
+    } else {
+      const fim = zonedDateTimeToUtc(bruto.ate, timeZone, 23, 59, 59, 0).toISOString();
+      partes.push(`UNTIL=${fim.replace(/[-:]/g, "").replace(/\.\d{3}/, "")}`);
+    }
+  }
+  if (bruto.vezes !== undefined) {
+    if (!Number.isInteger(bruto.vezes) || bruto.vezes < 1) {
+      throw new HttpError(400, "`recorrencia.vezes` deve ser inteiro ≥ 1.");
+    }
+    partes.push(`COUNT=${bruto.vezes}`);
+  }
+
+  return [`RRULE:${partes.join(";")}`];
 }
 
 /** Resolve o nome da agenda (parcial, sem acento) no id gravável. */
@@ -490,12 +584,15 @@ export async function criarEvento(
   const categoria = validaCategoria(input.categoria);
   validaExclusividadeTags(categoria, delegavel);
 
+  const duracaoMinutos = validaDuracao(input.duracaoMinutos);
+  const recurrence = montarRecorrencia(input.recorrencia, !input.horaInicio, ctx.timeZone);
+
   const calendarId = await resolverAgendaGravavel(ctx, input.agenda);
   const { startTime, endTime } = montarHorarios(
     input.data,
     input.horaInicio,
     input.horaFim,
-    input.duracaoMinutos,
+    duracaoMinutos,
     ctx.timeZone
   );
 
@@ -516,7 +613,7 @@ export async function criarEvento(
       isImportant: importante === true,
       delegateTo: input.responsavel?.trim() ? { name: input.responsavel.trim() } : undefined,
       attendees: input.convidados,
-      recurrence: input.recorrencia,
+      recurrence,
     },
     ctx.timeZone
   );
@@ -545,6 +642,14 @@ export async function atualizarEvento(
       "`diaInteiro: true` e `horaInicio`/`horaFim` são mutuamente exclusivos — " +
         "dia inteiro não tem hora."
     );
+  }
+  const duracaoMinutos = validaDuracao(input.duracaoMinutos);
+  if (duracaoMinutos !== undefined && (input.diaInteiro === true || input.horaFim !== undefined)) {
+    throw new HttpError(400, "`duracaoMinutos` não combina com `diaInteiro: true` nem com `horaFim`.");
+  }
+  const removerRecorrencia = mapaBooleano(input.removerRecorrencia, "removerRecorrencia");
+  if (removerRecorrencia && input.recorrencia !== undefined) {
+    throw new HttpError(400, "`recorrencia` e `removerRecorrencia` são exclusivos.");
   }
 
   const existente = await getEventFromAnyCalendar(ctx.accessToken, id);
@@ -584,7 +689,13 @@ export async function atualizarEvento(
   //
   // `diaInteiro` converte o evento entre dia inteiro e horário fixo — o
   // Google recusa PATCH que troca o formato (vira PUT no `updateEvent`).
-  if (input.data || input.horaInicio || input.horaFim || input.diaInteiro !== undefined) {
+  if (
+    input.data ||
+    input.horaInicio ||
+    input.horaFim ||
+    input.diaInteiro !== undefined ||
+    duracaoMinutos !== undefined
+  ) {
     const dataOriginal = getTaskGridDateKey(
       existente.startTime,
       existente.isAllDay,
@@ -615,7 +726,21 @@ export async function atualizarEvento(
       );
     }
 
-    const { startTime, endTime } = montarHorarios(data, hora, input.horaFim, undefined, ctx.timeZone);
+    if (duracaoMinutos !== undefined && hora === undefined) {
+      throw new HttpError(
+        400,
+        "Evento de dia inteiro não tem duração em minutos — informe `horaInicio` junto (ou `diaInteiro: false`)."
+      );
+    }
+
+    // Sem duração nem hora de fim, mudar a hora mantém a duração original
+    // (antes caía no padrão de 1h e encurtava/esticava o evento).
+    const duracaoOriginal = existente.isAllDay
+      ? undefined
+      : Math.round((new Date(existente.endTime).getTime() - new Date(existente.startTime).getTime()) / 60_000);
+    const duracao = duracaoMinutos ?? (duracaoOriginal && duracaoOriginal > 0 ? duracaoOriginal : undefined);
+
+    const { startTime, endTime } = montarHorarios(data, hora, input.horaFim, duracao, ctx.timeZone);
     updates.startTime = startTime;
     updates.endTime = endTime;
   }
@@ -630,6 +755,18 @@ export async function atualizarEvento(
 
   if (temCamposGerais) {
     task = await updateEvent(ctx.accessToken, id, updates, ctx.timeZone, calendarId, escopo);
+  }
+
+  // Recorrência numa chamada própria: o updateEvent força escopo "todas" quando
+  // há RRULE, e misturar no patch geral levaria título/hora pra série inteira
+  // mesmo com escopo "esta".
+  if (input.recorrencia !== undefined) {
+    const diaInteiroFinal = input.diaInteiro ?? existente.isAllDay;
+    const recurrence = montarRecorrencia(input.recorrencia, diaInteiroFinal, ctx.timeZone);
+    task = await updateEvent(ctx.accessToken, task.id, { recurrence }, ctx.timeZone, calendarId, "all");
+  } else if (removerRecorrencia) {
+    if (!existente.isRecurring) throw new HttpError(400, "O evento não é recorrente.");
+    task = await updateEvent(ctx.accessToken, task.id, { removeRecurrence: true }, ctx.timeZone, calendarId, "this");
   }
 
   // Marcadores que o updateEvent não cobre — cada um é uma operação própria.

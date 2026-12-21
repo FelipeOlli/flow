@@ -170,6 +170,28 @@ export type Escopo = "esta" | "seguintes" | "todas";
 export type PilarEvento = "trabalho" | "saude" | "familia" | "espiritualidade";
 export type CategoriaEvento = "operacional" | "estrategico";
 
+export type FrequenciaRecorrencia = "diaria" | "semanal" | "mensal" | "anual";
+export type DiaSemana = "dom" | "seg" | "ter" | "qua" | "qui" | "sex" | "sab";
+
+/**
+ * Recorrência descrita em campos simples — o serviço monta a RRULE.
+ * `ate` e `vezes` são exclusivos; sem nenhum dos dois, repete sem fim.
+ * `rrule` (ex.: "FREQ=MONTHLY;BYDAY=2TU") é a saída para padrões que os
+ * campos não cobrem e, quando vem, ignora os demais.
+ */
+export interface RecorrenciaSimples {
+  frequencia?: FrequenciaRecorrencia;
+  /** A cada N (dias/semanas/meses/anos). Padrão: 1. */
+  intervalo?: number;
+  /** Só faz sentido em `semanal`. */
+  diasSemana?: DiaSemana[];
+  /** Última data (YYYY-MM-DD), inclusiva. */
+  ate?: string;
+  /** Número total de ocorrências. */
+  vezes?: number;
+  rrule?: string;
+}
+
 export interface ParamsCriarEvento {
   titulo: string;
   /** Data do evento (YYYY-MM-DD). */
@@ -196,8 +218,8 @@ export interface ParamsCriarEvento {
   responsavel?: string;
   /** E-mails dos convidados. */
   convidados?: string[];
-  /** Regras de recorrência, ex.: ["RRULE:FREQ=WEEKLY;BYDAY=MO"]. */
-  recorrencia?: string[];
+  /** Recorrência: campos simples ou linhas cruas (["RRULE:FREQ=WEEKLY;BYDAY=MO"]). */
+  recorrencia?: RecorrenciaSimples | string[];
 }
 
 export interface ParamsAtualizarEvento {
@@ -214,6 +236,18 @@ export interface ParamsAtualizarEvento {
    * Exclusivo com `horaInicio`/`horaFim`.
    */
   diaInteiro?: boolean;
+  /**
+   * Duração em minutos (sem `horaFim`). Sem ela, uma mudança de hora mantém a
+   * duração original do evento.
+   */
+  duracaoMinutos?: number;
+  /**
+   * Define/troca o padrão de repetição. Sempre atinge a série inteira (uma
+   * ocorrência isolada não carrega RRULE própria).
+   */
+  recorrencia?: RecorrenciaSimples | string[];
+  /** Encerra a repetição a partir desta ocorrência (as anteriores ficam). */
+  removerRecorrencia?: boolean;
   descricao?: string;
   /** Local físico do evento (endereço). String vazia limpa. */
   local?: string;

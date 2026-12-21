@@ -467,6 +467,46 @@ export function criarServidorSecretaria(
   );
 
   // ───────────────────────── Escrita (Fase 4) ─────────────────────────
+  const recorrenciaSchema = z
+    .object({
+      frequencia: z.enum(["diaria", "semanal", "mensal", "anual"]).optional().describe("Com que frequência repete."),
+      intervalo: z.number().int().min(1).optional().describe("A cada N períodos (2 + semanal = quinzenal). Padrão: 1."),
+      dias_semana: z
+        .array(z.enum(["dom", "seg", "ter", "qua", "qui", "sex", "sab"]))
+        .optional()
+        .describe("Dias da semana (só com frequência semanal). Ex.: [\"seg\",\"qua\"]."),
+      ate: z.string().optional().describe("Última data (YYYY-MM-DD), inclusiva. Exclusivo com `vezes`."),
+      vezes: z.number().int().min(1).optional().describe("Total de ocorrências. Exclusivo com `ate`."),
+      rrule: z
+        .string()
+        .optional()
+        .describe("RRULE crua para padrões que os campos não cobrem (ex.: \"FREQ=MONTHLY;BYDAY=2TU\" = 2ª terça do mês). Se vier, ignora os outros campos."),
+    })
+    .describe("Repetição do evento. Sem `ate` nem `vezes`, repete sem fim.");
+
+  type RecorrenciaArgs = z.infer<typeof recorrenciaSchema>;
+  const paraRecorrencia = (r: RecorrenciaArgs | undefined) =>
+    r && {
+      frequencia: r.frequencia,
+      intervalo: r.intervalo,
+      diasSemana: r.dias_semana,
+      ate: r.ate,
+      vezes: r.vezes,
+      rrule: r.rrule,
+    };
+  const descreverRecorrencia = (r: RecorrenciaArgs | undefined): string => {
+    if (!r) return "";
+    if (r.rrule) return r.rrule;
+    return [
+      r.frequencia,
+      r.intervalo && r.intervalo > 1 ? `a cada ${r.intervalo}` : "",
+      r.dias_semana?.length ? `(${r.dias_semana.join(", ")})` : "",
+      r.ate ? `até ${r.ate}` : "",
+      r.vezes ? `${r.vezes} vezes` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  };
   // Toda ferramenta de escrita exige `confirmar: true`. Sem isso, ela devolve
   // só a prévia do que vai acontecer — o Claude mostra ao usuário, o usuário
   // responde "pode criar", e aí a chamada é repetida com confirmar: true.
@@ -483,13 +523,21 @@ export function criarServidorSecretaria(
         "Sobre as marcações: `responsavel` é quem fica com a entrega desta tarefa; " +
         "`delegavel` é a tag D (tarefa que pode virar delegação permanente, aparece na " +
         "Revisão Semanal) — são coisas diferentes. `categoria` (O/E) e `delegavel` (D) são " +
-        "mutuamente exclusivos: use um ou outro, nunca os dois.",
+        "mutuamente exclusivos: use um ou outro, nunca os dois. " +
+        "Duração: `hora_fim` OU `duracao_minutos` (sem nenhum, 1h). " +
+        "Repetição: `recorrencia` (ex.: toda segunda até 31/03 = {frequencia:\"semanal\", dias_semana:[\"seg\"], ate:\"2027-03-31\"}).",
       inputSchema: {
         titulo: z.string().min(1).describe("Título do evento."),
         data: z.string().describe("Data do evento (YYYY-MM-DD)."),
         hora_inicio: z.string().optional().describe("Hora de início (HH:MM). Sem ela: dia inteiro."),
         hora_fim: z.string().optional().describe("Hora de término (HH:MM). Padrão: 1h depois do início."),
-        duracao_minutos: z.number().int().optional().describe("Duração em minutos (se não houver hora_fim)."),
+        duracao_minutos: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Duração em minutos, contada da hora de início (ex.: 90). Use no lugar de `hora_fim`."),
+        recorrencia: recorrenciaSchema.optional(),
         agenda: z.string().optional().describe("Nome ou id da agenda (ex.: \"DevPoint\"). Padrão: principal."),
         descricao: z.string().optional().describe("Descrição do evento."),
         local: z.string().optional().describe("Local físico do evento (endereço, sala, prédio)."),
@@ -513,7 +561,9 @@ export function criarServidorSecretaria(
       if (!podeEscrever) return semPermissao;
 
       const quando = args.hora_inicio
-        ? `${args.data} ${args.hora_inicio}${args.hora_fim ? `–${args.hora_fim}` : ""}`
+        ? `${args.data} ${args.hora_inicio}${
+            args.hora_fim ? `–${args.hora_fim}` : args.duracao_minutos ? ` (${args.duracao_minutos} min)` : ""
+          }`
         : `${args.data} (dia inteiro)`;
 
       if (!args.confirmar) {
@@ -521,6 +571,7 @@ export function criarServidorSecretaria(
           "Vou criar no Flow:",
           `• ${args.titulo}`,
           `• Quando: ${quando}`,
+          args.recorrencia ? `• Repete: ${descreverRecorrencia(args.recorrencia)}` : "",
           args.agenda ? `• Agenda: ${args.agenda}` : "",
           args.descricao ? `• Descrição: ${args.descricao}` : "",
           args.local ? `• Local: ${args.local}` : "",
@@ -551,6 +602,7 @@ export function criarServidorSecretaria(
           importante: args.importante,
           responsavel: args.responsavel,
           convidados: args.convidados,
+          recorrencia: paraRecorrencia(args.recorrencia),
         });
         return resposta({ evento }, `Criado ✓ ${formatarEvento(evento)}`);
       } catch (e) {
@@ -569,6 +621,9 @@ export function criarServidorSecretaria(
         "(`agenda_destino`) ou marca como concluído. " +
         "Também converte o evento entre dia inteiro e horário fixo: use `dia_inteiro` " +
         "(true = dia inteiro, false = horário fixo com `hora_inicio`). " +
+        "Duração: `duracao_minutos` muda o fim (mantém o início); sem ela, mudar a hora mantém a duração atual. " +
+        "Repetição: `recorrencia` define/troca o padrão da SÉRIE INTEIRA (também transforma evento avulso em recorrente); " +
+        "`remover_recorrencia: true` encerra a repetição a partir desta ocorrência. " +
         "IMPORTANTE: chame em duas etapas — primeiro SEM `confirmar` para mostrar ao " +
         "usuário o que vai mudar, e só depois que o usuário autorizar, chame de novo " +
         "com `confirmar: true`. " +
@@ -591,6 +646,17 @@ export function criarServidorSecretaria(
               "false = horário fixo (a hora vem de `hora_inicio`). " +
               "Exclusivo com `hora_inicio`/`hora_fim`."
           ),
+        duracao_minutos: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Nova duração em minutos, a partir do início. Exclusivo com `hora_fim` e `dia_inteiro: true`."),
+        recorrencia: recorrenciaSchema.optional(),
+        remover_recorrencia: z
+          .boolean()
+          .optional()
+          .describe("true encerra a repetição: esta ocorrência vira a última da série. Exclusivo com `recorrencia`."),
         descricao: z.string().optional().describe("Nova descrição."),
         local: z.string().optional().describe("Novo local físico do evento (endereço, sala, prédio). String vazia limpa."),
         agenda_destino: z
@@ -629,6 +695,9 @@ export function criarServidorSecretaria(
           hora_inicio: args.hora_inicio,
           hora_fim: args.hora_fim,
           dia_inteiro: args.dia_inteiro,
+          duracao_minutos: args.duracao_minutos,
+          recorrencia: args.recorrencia ? `${descreverRecorrencia(args.recorrencia)} (série inteira)` : undefined,
+          remover_recorrencia: args.remover_recorrencia,
           descricao: args.descricao,
           local: args.local,
           agenda_destino: args.agenda_destino,
@@ -660,6 +729,9 @@ export function criarServidorSecretaria(
           horaInicio: args.hora_inicio,
           horaFim: args.hora_fim,
           diaInteiro: args.dia_inteiro,
+          duracaoMinutos: args.duracao_minutos,
+          recorrencia: paraRecorrencia(args.recorrencia),
+          removerRecorrencia: args.remover_recorrencia,
           descricao: args.descricao,
           local: args.local,
           agendaDestino: args.agenda_destino,
