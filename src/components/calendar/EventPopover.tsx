@@ -486,10 +486,13 @@ export function EventPopover({
       setEditing(false);
       setFeedback("Evento atualizado com sucesso.");
     } catch (err) {
+      const mensagem = (err as { mensagem?: unknown } | null)?.mensagem;
       setError(
-        err instanceof Error && err.message === "InsufficientCalendarPermission"
-          ? "Sem permissão de escrita neste calendário. Verifique o compartilhamento."
-          : "Erro ao salvar alterações"
+        typeof mensagem === "string"
+          ? mensagem
+          : err instanceof Error && err.message === "InsufficientCalendarPermission"
+            ? "Sem permissão de escrita neste calendário. Verifique o compartilhamento."
+            : "Erro ao salvar alterações"
       );
     } finally {
       setSaving(false);

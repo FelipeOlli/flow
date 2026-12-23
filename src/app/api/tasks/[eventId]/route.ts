@@ -15,6 +15,7 @@ import {
   listWritableCalendars,
   updateEventRsvp,
   getEventById,
+  ErroAgendaConvidada,
 } from "@/lib/google-calendar";
 import { getValidAccessToken } from "@/lib/token-store";
 import { extractErrorReason, extractErrorStatus } from "@/lib/migration";
@@ -130,6 +131,9 @@ export async function PATCH(req: NextRequest, context: { params: Params }) {
     return NextResponse.json(task);
   } catch (err) {
     console.error("[API tasks PATCH]", eventId, extractErrorReason(err), err);
+    if (err instanceof ErroAgendaConvidada) {
+      return NextResponse.json({ error: err.codigo, mensagem: err.message }, { status: 409 });
+    }
     const googleStatus = extractErrorStatus(err);
     // 403 do Google costuma indicar calendário compartilhado só como leitor
     // (ex.: TI CF Contabilidade) — sem permissão de escrita para editar o evento.

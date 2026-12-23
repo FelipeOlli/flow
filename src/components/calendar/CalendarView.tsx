@@ -659,7 +659,10 @@ export function CalendarView({ initialDate }: CalendarViewProps) {
         // Propaga o código de erro da API (ex.: "InsufficientCalendarPermission")
         // pra o popover conseguir mostrar uma mensagem específica em vez de genérica.
         const data = await res.json().catch(() => null);
-        throw new Error(data?.error ?? "Failed to update event");
+        // `mensagem` = texto pronto pra pessoa (ex.: agenda só convidada).
+        throw Object.assign(new Error(data?.error ?? "Failed to update event"), {
+          mensagem: typeof data?.mensagem === "string" ? data.mensagem : undefined,
+        });
       }
     };
 

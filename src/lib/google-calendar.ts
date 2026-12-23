@@ -292,6 +292,11 @@ async function fetchAllCalendarsEvents(
     const status = item.event.attendees?.find((a) => a.self)?.responseStatus ?? "";
     return rsvpPriority[status] ?? 0;
   };
+  // A chave é série + ocorrência: as ocorrências de uma série recorrente
+  // compartilham o MESMO iCalUID (verificado na API). Só pelo iCalUID, a
+  // listagem guardava uma ocorrência por série na janela — um evento diário
+  // aparecia uma vez na semana. A mesma ocorrência em duas agendas tem o mesmo
+  // `originalStartTime`, então continua sendo deduplicada.
   const seenUIDs = new Map<string, RawItem>();
   const tasks: FlowTask[] = [];
   for (const item of allRaw) {
@@ -300,9 +305,19 @@ async function fetchAllCalendarsEvents(
       tasks.push(mapEvent(item.event, item.calId, item.calName, item.calColor, masterCodeMap));
       continue;
     }
-    const existing = seenUIDs.get(uid);
+    const ocorrencia =
+      item.event.originalStartTime?.dateTime ??
+      item.event.originalStartTime?.date ??
+      item.event.start?.dateTime ??
+      item.event.start?.date ??
+      "";
+    // Normaliza o instante: a mesma ocorrência pode vir com offsets diferentes
+    // em agendas de fusos diferentes.
+    const instante = ocorrencia.length > 10 ? String(new Date(ocorrencia).getTime()) : ocorrencia;
+    const chave = `${uid}|${instante}`;
+    const existing = seenUIDs.get(chave);
     if (!existing || selfStatus(item) > selfStatus(existing)) {
-      seenUIDs.set(uid, item);
+      seenUIDs.set(chave, item);
     }
   }
   seenUIDs.forEach((item) => {
@@ -834,11 +849,7 @@ export async function updateEvent(
     const { data: instance } = await calendar.events.get({ calendarId, eventId });
     const masterId = instance.recurringEventId ?? eventId;
     const { data: master } = await calendar.events.get({ calendarId, eventId: masterId });
-    if (!agendaOrganizaEvento(master)) {
-      throw new Error(
-        "Esta agenda é só convidada do evento: só quem organizou pode encerrar a repetição."
-      );
-    }
+    exigirOrganizador(master, "encerrar a repetição");
     const originalStart =
       instance.originalStartTime?.dateTime ??
       instance.originalStartTime?.date ??
@@ -880,12 +891,18 @@ export async function updateEvent(
   const masterId = instance.recurringEventId ?? eventId;
 
   if (scope === "all") {
+    if (updates.recurrence !== undefined) {
+      const master = masterId === eventId ? instance : (await calendar.events.get({ calendarId, eventId: masterId })).data;
+      exigirOrganizador(master, "mudar a repetição");
+    }
     const requestBody = buildRequestBody(updates.startTime, updates.endTime);
     return patchAndMap(masterId, requestBody);
   }
 
   // thisAndFollowing
   const { data: master } = await calendar.events.get({ calendarId, eventId: masterId });
+  // Dividir a série exige truncar a RRULE do mestre — convidado não consegue.
+  exigirOrganizador(master, "alterar \"esta e as seguintes\"");
   const originalStart =
     instance.originalStartTime?.dateTime ??
     instance.originalStartTime?.date ??
@@ -925,14 +942,27 @@ export async function updateEvent(
   });
   await calendar.events.patch({ calendarId, eventId: masterId, requestBody: { recurrence: truncatedRecurrence } });
 
-  // Original RRULE without UNTIL/COUNT — for the new series
+  // RRULE da série nova: mantém o UNTIL original (se havia) e recalcula o
+  // COUNT — ele é relativo ao DTSTART, então a série nova leva só as
+  // ocorrências que faltam. Antes os dois eram descartados e a série nova
+  // virava infinita.
+  const totalCount = rruleCount(master.recurrence);
+  let countRestante: number | undefined;
+  if (totalCount !== undefined) {
+    const jaPassaram = await contarOcorrenciasAte(
+      calendar,
+      masterId,
+      calendarId,
+      master.start?.dateTime ?? master.start?.date ?? originalStart,
+      originalStart
+    );
+    countRestante = Math.max(1, totalCount - jaPassaram);
+  }
   const originalRRule = (master.recurrence ?? []).map((line) => {
     if (line.startsWith("RRULE:")) {
-      return "RRULE:" + line
-        .slice(6)
-        .split(";")
-        .filter((p) => !p.startsWith("UNTIL=") && !p.startsWith("COUNT="))
-        .join(";");
+      const partes = line.slice(6).split(";").filter((p) => !p.startsWith("COUNT="));
+      if (countRestante !== undefined) partes.push(`COUNT=${countRestante}`);
+      return "RRULE:" + partes.join(";");
     }
     return line;
   });
@@ -1440,6 +1470,9 @@ export async function moverEventoParaAgenda(
     calendarId: fromCalendarId,
     eventId: masterId ?? eventId,
   });
+  // Truncar a série de origem exige ser o organizador; como convidado o Google
+  // ignora o UNTIL e a série ficaria duplicada nas duas agendas.
+  exigirOrganizador(master, "dividir a série entre agendas");
 
   const originalStart =
     evento.originalStartTime?.dateTime ??
@@ -1464,7 +1497,7 @@ export async function moverEventoParaAgenda(
   const cutoffDate = new Date(cutoffMs);
   const untilUtc =
     `${cutoffDate.getUTCFullYear()}${pad(cutoffDate.getUTCMonth() + 1)}${pad(cutoffDate.getUTCDate())}` +
-    `${pad(cutoffDate.getUTCHours())}${pad(cutoffDate.getUTCMinutes())}${pad(cutoffDate.getUTCSeconds())}Z`;
+    `T${pad(cutoffDate.getUTCHours())}${pad(cutoffDate.getUTCMinutes())}${pad(cutoffDate.getUTCSeconds())}Z`;
 
   const recurrenceTruncada = (master.recurrence ?? []).map((line) => {
     if (!line.startsWith("RRULE:")) return line;
@@ -1544,6 +1577,26 @@ export async function moverEventoParaAgenda(
  */
 function agendaOrganizaEvento(event: calendar_v3.Schema$Event): boolean {
   return !event.organizer || event.organizer.self === true;
+}
+
+/**
+ * Pedido que só o organizador da série consegue cumprir (mudar/encerrar a
+ * repetição, dividir a série). Como convidado, o Google responde 200 e ignora
+ * — por isso o Flow recusa antes, em vez de reportar um sucesso que não houve.
+ */
+export class ErroAgendaConvidada extends Error {
+  readonly codigo = "AgendaConvidada";
+  constructor(acao: string) {
+    super(
+      `Esta agenda é só convidada do evento: só quem organizou pode ${acao}. ` +
+        "Dá pra alterar só esta ocorrência, ou apagar a série inteira desta agenda."
+    );
+    this.name = "ErroAgendaConvidada";
+  }
+}
+
+function exigirOrganizador(master: calendar_v3.Schema$Event, acao: string): void {
+  if (!agendaOrganizaEvento(master)) throw new ErroAgendaConvidada(acao);
 }
 
 export async function deleteEvent(
@@ -1635,6 +1688,50 @@ export async function getEventRecurrenceRule(
   const masterId = instance.recurringEventId ?? eventId;
   const master = masterId === eventId ? instance : (await calendar.events.get({ calendarId, eventId: masterId })).data;
   return master.recurrence?.length ? master.recurrence : null;
+}
+
+/**
+ * Troca a lista de convidados preservando o objeto de quem continua (resposta,
+ * nome, organizador) — `updateEvent` reenvia só o e-mail e zeraria as respostas.
+ * Não manda e-mail de convite (sem `sendUpdates`), igual à edição pela tela.
+ */
+export async function definirConvidados(
+  accessToken: string,
+  eventId: string,
+  calendarId: string,
+  emails: string[],
+  scope: "this" | "all" = "this"
+): Promise<FlowTask> {
+  const calendar = getClient(accessToken);
+  const targetId = await resolveEventId(calendar, eventId, calendarId, scope);
+  const { data: atual } = await calendar.events.get({ calendarId, eventId: targetId });
+  exigirOrganizador(atual, "mudar os convidados");
+
+  const porEmail = new Map(
+    (atual.attendees ?? [])
+      .filter((a) => a.email)
+      .map((a) => [a.email!.toLowerCase(), a] as const)
+  );
+  const vistos = new Set<string>();
+  const attendees: calendar_v3.Schema$EventAttendee[] = [];
+  for (const bruto of emails) {
+    const email = bruto.trim().toLowerCase();
+    if (!email || vistos.has(email)) continue;
+    vistos.add(email);
+    attendees.push(porEmail.get(email) ?? { email });
+  }
+  // O próprio dono da agenda (self) e salas não são "convidados" que a pessoa
+  // edita — se estavam na lista, continuam.
+  for (const [email, a] of Array.from(porEmail.entries())) {
+    if (!vistos.has(email) && (a.self || a.resource)) attendees.push(a);
+  }
+
+  const { data } = await calendar.events.patch({
+    calendarId,
+    eventId: targetId,
+    requestBody: { attendees },
+  });
+  return mapEvent(data, calendarId);
 }
 
 export async function updateEventRsvp(
