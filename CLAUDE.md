@@ -129,7 +129,10 @@ flow/
 ### Google Calendar
 - **`minAccessRole: "reader"`** em `listCalendarEntries`: A migração usa `reader` (não `writer`) para enxergar todos os calendários, incluindo os compartilhados como `ti@cfcontabilidade.com`. Não reverter para `writer`.
 - **`singleEvents: true`** em todas as listagens: Eventos recorrentes são expandidos individualmente.
-- **Série recorrente em agenda só convidada**: o Google aceita o `patch` da RRULE vindo de quem não organiza (`organizer.self` ausente) mas **ignora em silêncio** — não dá pra encurtar a série. `agendaOrganizaEvento()` (`google-calendar.ts`): no `deleteEvent` com "seguintes", convidado remove a **série inteira** daquela agenda (decidido com o Felipe, perde o histórico); `removeRecurrence` como convidado lança erro.
+- **Série recorrente em agenda só convidada**: o Google aceita o `patch` da RRULE vindo de quem não organiza (`organizer.self` ausente) mas **ignora em silêncio** — não dá pra encurtar a série. `agendaOrganizaEvento()` (`google-calendar.ts`): no `deleteEvent` com "seguintes", convidado remove a **série inteira** daquela agenda (decidido com o Felipe, perde o histórico).
+- **Guarda de convidado (`ErroAgendaConvidada`)**: o Flow recusa **antes** o que o Google ignoraria — mudar/encerrar a repetição, editar "esta e as seguintes", mudar convidados e mover "seguintes" entre agendas. Secretária → **409** com a explicação; tela → a rota `/api/tasks/[id]` devolve `{ error: "AgendaConvidada", mensagem }` (409) e o popover mostra a `mensagem` (antes: "Erro ao salvar alterações").
+- **Deduplicação da listagem é por série + ocorrência** (`iCalUID|originalStartTime`), em `fetchAllCalendarsEvents`. As ocorrências de uma série têm o **mesmo** `iCalUID` (verificado na API) — deduplicar só pelo `iCalUID` (como era desde 2026-06-12) guardava uma ocorrência por série na janela: evento diário aparecia 1× na semana, semanal 1× no mês, na tela e no MCP. **Não voltar pra chave só `iCalUID`.**
+- **"Esta e as seguintes" mantém o fim da série**: a série nova herda o `UNTIL` original e recebe `COUNT` = ocorrências que faltam (`contarOcorrenciasAte`). Antes os dois eram descartados e a série nova virava infinita. No `moverEventoParaAgenda`, o `UNTIL` do corte saía sem o `T` (`20261215235959Z`, RRULE inválida) — corrigido.
 - **Completion via extended properties + colorId**: `flowCompleted: "true"` em `extendedProperties.private` + `colorId: "2"` (verde). A cor original é salva em `flowOriginalColorId` para restauração ao desmarcar.
 - **All-day events usam `date` prefix** (não `dateTime`): Evita UTC drift em fusos como America/Sao_Paulo. `getTaskGridDateKey()` extrai o prefixo literal da string.
 
@@ -170,7 +173,10 @@ flow/
 - **Rate limit**: 120 req/min por IP, em memória (`src/lib/secretaria-auth.ts`). Log de acesso em `[SECRETARIA]` (method, path, status, duração, ip).
 - **Rota fora do NextAuth**: `api/secretaria` está na allowlist do `src/middleware.ts` — a autenticação é o bearer, não a sessão.
 - **Token do Google nunca sai do servidor**: a rota usa `getValidAccessToken()` (token-store). Quem consome a API nunca vê credencial do Google.
-- **Endpoints**: `GET /agendas` · `GET /eventos?de=&ate=&agenda=&status=&limite=&offset=` · `GET /eventos/proximos?minutos=` · `GET /eventos/em-aberto?dias_parado=` · `GET /eventos/por-responsavel?pessoa=` · `GET /eventos/{id}`
+- **Endpoints**: `GET /agendas` · `GET /eventos?busca=&de=&ate=&agenda=&status=&limite=&offset=` · `GET /eventos/proximos?minutos=` · `GET /eventos/em-aberto?dias_parado=` · `GET /eventos/por-responsavel?pessoa=` · `GET /eventos/{id}` · `GET /convites` · `GET /estatisticas?ano=` · `GET /cobranca` · `GET /contatos` · escrita: `POST /eventos` · `PATCH /eventos/{id}` · `DELETE /eventos/{id}?escopo=` · `POST /eventos/{id}/rsvp`
+- **Busca** (`busca=`): todas as palavras, sem acento/maiúscula, em título/descrição/local/agenda/responsável. Sem `de`/`ate`, a janela vira 180 dias pra cada lado.
+- **Detalhe** (`GET /eventos/{id}`) traz a mais: `convidados_detalhe` (e-mail + resposta), `minha_resposta`, `regra_recorrencia` + `recorrencia_resumo`, `proximo_passo` + `progresso_etapas`. A listagem não traz (custaria uma ida ao Google por evento).
+- **Estatísticas**: `calcularEstatisticas()` em `src/lib/stats.ts` — a rota `/api/stats` (tela) e a secretária usam a mesma função.
 - **Formato do evento**: `id`, `titulo`, `agenda`, `agenda_id`, `inicio`, `fim`, `dia`, `dia_inteiro`, `status` (aberto|concluido|cancelado|recusado — derivado, não existe no Google), `responsavel`, `responsavel_email`, `atualizado_em`, `dias_em_aberto`, `descricao`, `local`, `link_virtual`, `importante`, `delegavel`, `recorrente`, `categoria`, `pilar`, `convidados`. Resposta: `{ dados: [...], paginacao: { total, limite, offset } }`.
 - **`local` é o endereço físico; `link_virtual` é o link de videoconferência** — campos separados desde 2026-11-27. Antes, `local` devolvia o `hangoutLink` (o Meet), e o endereço do evento não era lido em lugar nenhum: o `location` do Google Calendar não era mapeado no `FlowTask`. Agora `mapEvent` lê `event.location` → `FlowTask.location`, e a secretária devolve `local` (endereço) + `link_virtual` (Meet).
 - **Limites**: máximo 500 itens por página, janela máxima de 366 dias por consulta (acima disso, 400). Sem `de`/`ate`, o padrão é de 7 dias atrás a 60 dias à frente.
@@ -186,11 +192,16 @@ flow/
 
 ### Secretária de IA (MCP + monitoramento)
 - **Servidor MCP** com as mesmas ferramentas em dois transportes: **stdio** (`mcp/server.ts`, pro Claude Code/Desktop) e **HTTP** (`/mcp` no app, pro Claude no celular via conector do claude.ai). As ferramentas são compartilhadas em `src/lib/secretaria-mcp.ts` — um só lugar, sem duplicar.
-- **8 ferramentas**: 6 de leitura (`listar_eventos`, `eventos_proximos`, `eventos_em_aberto`, `eventos_por_responsavel`, `listar_agendas`, `detalhe_evento`) + 2 de escrita (`criar_evento`, `atualizar_evento`). Config: `FLOW_API_URL` + `FLOW_API_TOKEN` (+ `FLOW_API_WRITE_TOKEN` para escrita).
+- **17 ferramentas**: leitura — `listar_eventos` (com `busca`), `eventos_proximos`, `eventos_em_aberto`, `eventos_por_responsavel`, `listar_agendas`, `detalhe_evento`, `listar_convites`, `estatisticas`, `cobranca`, `contatos`, `etapas_evento`; escrita — `criar_evento`, `atualizar_evento`, `apagar_evento`, `responder_convite`, `definir_etapas`, `acao_etapa`. Config: `FLOW_API_URL` + `FLOW_API_TOKEN` (+ `FLOW_API_WRITE_TOKEN` para escrita).
 - **Rota `/mcp`**: `WebStandardStreamableHTTPServerTransport` (SDK 1.32) em modo **stateless** (servidor+transporte novos por requisição) → o app pode reiniciar sem quebrar o conector. `server.connect(transport)` **antes** de `handleRequest` — sem isso a resposta sai vazia. Auth por `Authorization: Bearer <FLOW_API_TOKEN>` (mesmo token da API) e CORS liberado.
 - **O `Accept` é normalizado antes do transporte**: o SDK exige `application/json` **e** `text/event-stream` no POST e responde 406 se faltar um dos dois — o conector do claude.ai reporta isso como "fetch failed". A rota ainda responde no formato que o cliente pediu (JSON ou SSE) e delega GET/DELETE ao transporte.
 - **Backend direto no app**: as ferramentas do `/mcp` consultam a agenda no mesmo processo (`src/lib/secretaria-service.ts`), sem hop HTTP — dentro do container `localhost:3000` não é confiável. O servidor stdio usa o backend HTTP (roda fora do app). Regra única de negócio, dois caminhos.
-- **Escrita (Fase 4)**: `criar_evento` e `atualizar_evento`, liberadas só com `FLOW_API_WRITE_TOKEN`. Toda escrita exige `confirmar: true` — sem ele, a ferramenta devolve só a prévia e não grava. **Sem ferramenta de apagar** (excluir por IA não volta).
+- **Escrita (Fase 4)**: liberada só com `FLOW_API_WRITE_TOKEN`. Toda escrita exige `confirmar: true` — sem ele, a ferramenta devolve só a prévia e não grava.
+- **`apagar_evento` existe desde 2026-12-23** (pedido do Felipe; antes ficava de fora por não ter volta). A prévia mostra dia, hora e agenda; a descrição manda pedir "pode apagar" explícito e preferir `concluir` pra tarefa feita.
+- **Convidados na edição**: `adicionar_convidados`/`remover_convidados` (e-mails) ou `convidados` (substitui; exclusivo com os outros dois). `definirConvidados()` (`google-calendar.ts`) preserva o objeto de quem continua — o `updateEvent` mandava só o e-mail e zerava as respostas. Não envia e-mail de convite (sem `sendUpdates`), igual à tela.
+- **`acao: "reabrir"`** desfaz a conclusão (`markEventIncomplete`, restaura a cor).
+- **`responder_convite`**: passar o `agenda_id` do `listar_convites` (a cópia com o RSVP do Felipe). Série: grava no mestre e cai pra ocorrência se recusar — mesma regra do botão do Telegram.
+- **`criar_evento` aceita `etapas`** (meta/prazo/etapas): o plano é validado **antes** de criar o evento, pra não sobrar evento sem plano.
 - **Marcações nas ferramentas de escrita**: `delegavel` (tag D), `importante` (estrela) e `categoria` (O/E). O `inputSchema` descreve o que cada uma é e que `responsavel` (quem entrega) ≠ `delegavel` (tag de candidata a delegação permanente, que alimenta a Revisão Semanal). `categoria` e `delegavel` são mutuamente exclusivos — pedir os dois dá 400.
 - **Mover entre agendas** (`agenda_destino` na `atualizar_evento`): o `events.move` do Google move **só eventos inteiros** — passar o id de uma ocorrência isolada de série recorrente dá **400**. Por isso a movimentação tem três caminhos, decididos por `decidirEstrategiaMovimentacao()` (`src/lib/movimentacao.ts`, lógica pura, testada isoladamente):
   - `mover` — evento sem série: `events.move` direto.
@@ -368,6 +379,21 @@ Manter as últimas 10 sessões. Sessões mais antigas podem ser condensadas em u
 ---
 
 ## 6. Última Sessão
+
+### 2026-12-23 — 360 do MCP: busca, convites, apagar, painéis e correção da dedup de séries
+
+**O que foi feito:** recorrência e duração na escrita (manhã, commit `07ad118`) e, depois, o 360: `busca` no `listar_eventos`; detalhe com convidados+resposta, regra de repetição e próximo passo; convidados e `reabrir` no `atualizar_evento`; `apagar_evento`; `listar_convites` + `responder_convite`; `estatisticas`; `cobranca`; `contatos`; `etapas` no `criar_evento`. Bugs: guarda de agenda convidada (409 explicado, também na tela), dedup de séries, `COUNT`/`UNTIL` no "seguintes", `T` do `UNTIL` no mover.
+
+**Arquivos novos:** `src/lib/stats.ts` · `src/app/api/secretaria/{convites,estatisticas,cobranca,contatos}/route.ts` · `src/app/api/secretaria/eventos/[id]/rsvp/route.ts`
+**Arquivos modificados:** `src/lib/google-calendar.ts` · `src/lib/secretaria-{backend,service,mcp}.ts` · `src/app/api/secretaria/eventos/route.ts` · `src/app/api/secretaria/eventos/[id]/route.ts` · `src/app/api/stats/route.ts` · `src/app/api/tasks/[eventId]/route.ts` · `src/components/calendar/{CalendarView,EventPopover}.tsx` · `tests/secretaria.test.mjs` · `CLAUDE.md`
+
+**Verificação:** `tsc` limpo (app e mcp) · `npm run build` OK · `npm run test:secretaria` → 136/136 (contra o Google real: etapas+busca+apagar, convidados+reabrir, COUNT no "seguintes") · `tools/list` e chamadas reais pelo `/mcp` (17 ferramentas). `iCalUID` compartilhado entre ocorrências conferido direto na API. **Não testado:** guarda de convidado (precisa de série organizada por outra pessoa), mover "seguintes" entre agendas, `responder_convite` gravando de verdade, a tela no navegador.
+
+**Decisões:** apagar liberado (pedido do Felipe) com prévia obrigatória; recusar com 409 em vez de "sucesso" silencioso em agenda convidada; dedup por série+ocorrência.
+
+**Pendente:** commit + deploy (o `deployAppService` de 21/12 deu timeout e produção ficou no `fc04268`); conferir na tela que séries diárias/semanais agora aparecem todas; itens 7 (Revisão Semanal), 8 (Kanban) e 11 (migração manual) do 360 ficaram de fora.
+
+---
 
 ### 2026-12-18 — Série recorrente não saía ao excluir "este e os seguintes"
 

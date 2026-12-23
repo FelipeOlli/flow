@@ -1,4 +1,4 @@
-import { listarEmailDoUsuario, getEventFromAnyCalendar, getEventsInRange, listReadableCalendars, listWritableCalendars, createEvent, updateEvent, markEventComplete, markEventImportant, markEventUnimportant, markEventDelegable, markEventUndelegable, setEventDelegate, setEventCategory, setEventPillar, moverEventoParaAgenda } from "@/lib/google-calendar";
+import { listarEmailDoUsuario, getEventFromAnyCalendar, getEventsInRange, listReadableCalendars, listWritableCalendars, createEvent, updateEvent, deleteEvent, definirConvidados, getEventRecurrenceRule, getFrequentAttendees, listarConvites as listarConvitesGoogle, updateEventRsvp, markEventIncomplete, ErroAgendaConvidada, markEventComplete, markEventImportant, markEventUnimportant, markEventDelegable, markEventUndelegable, setEventDelegate, setEventCategory, setEventPillar, moverEventoParaAgenda } from "@/lib/google-calendar";
 import {
   DEFAULT_LIMIT,
   MAX_RANGE_DAYS,
@@ -26,6 +26,11 @@ import type { PlanoEtapas } from "@/lib/etapas";
 import { extractErrorStatus } from "@/lib/migration";
 import { getValidAccessToken } from "@/lib/token-store";
 import { normalizeText } from "@/lib/text";
+import { formatGoogleRecurrence } from "@/lib/recurrence-format";
+import { calcularEstatisticas } from "@/lib/stats";
+import { groupDelegations } from "@/lib/delegation";
+import { listDelegateContacts } from "@/lib/delegate-contacts";
+import { selecionarConvitesPendentes } from "@/lib/novos-eventos";
 import type { FlowTask } from "@/types/task";
 import type {
   AgendaSecretaria,
@@ -34,6 +39,14 @@ import type {
   EventoSecretaria,
   ParamsAcaoEtapa,
   ParamsAtualizarEvento,
+  ParamsExcluirEvento,
+  ParamsResponderConvite,
+  ConviteSecretaria,
+  ConvidadoSecretaria,
+  RespostaConvite,
+  EstatisticasSecretaria,
+  CobrancaSecretaria,
+  ContatosSecretaria,
   ParamsCriarEvento,
   ParamsDefinirEtapas,
   PlanoSecretaria,
@@ -106,9 +119,11 @@ export async function listarEventos(
   const agenda = params.agenda?.trim() || undefined;
   const status = parseStatusParam(params.status ?? null) ?? undefined;
 
+  // Com busca, a janela padrão é maior: quem procura "dossiê" não sabe a data.
+  const busca = params.busca?.trim() ? normalizeText(params.busca) : "";
   const todayKey = getDateKeyInTimeZone(new Date(), ctx.timeZone);
-  const fromKey = de ?? shiftDateKey(todayKey, -7);
-  const toKey = ate ?? shiftDateKey(todayKey, 60);
+  const fromKey = de ?? shiftDateKey(todayKey, busca ? -180 : -7);
+  const toKey = ate ?? shiftDateKey(todayKey, busca ? 180 : 60);
   if (fromKey > toKey) throw new HttpError(400, "`de` não pode ser depois de `ate`");
 
   // Janela máxima: acima disso o Google vira a consulta em várias páginas
@@ -134,7 +149,19 @@ export async function listarEventos(
     timeZone: ctx.timeZone,
   });
 
-  const sorted = [...filtered].sort(
+  // Todas as palavras precisam aparecer (título, descrição, local, agenda,
+  // responsável) — mesmo critério da busca da tela, sem acento/maiúscula.
+  const palavras = busca.split(" ").filter(Boolean);
+  const encontrados = palavras.length
+    ? filtered.filter((t) => {
+        const texto = normalizeText(
+          [t.title, t.description ?? "", t.location ?? "", t.calendarName ?? "", t.delegateTo?.name ?? ""].join(" ")
+        );
+        return palavras.every((p) => texto.includes(p));
+      })
+    : filtered;
+
+  const sorted = [...encontrados].sort(
     (a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
   );
   const { dados, paginacao } = paginate(
@@ -248,7 +275,228 @@ export async function listarEventoPorId(
   if (!task || !agendaPermitida(ctx, task.calendarId)) {
     throw new HttpError(404, "Evento não encontrado");
   }
-  return { evento: toSecretariaEvent(task, ctx.timeZone) };
+  const evento: EventoSecretaria = toSecretariaEvent(task, ctx.timeZone);
+
+  evento.convidados_detalhe = (task.attendees ?? [])
+    .filter((a) => a.email)
+    .map((a): ConvidadoSecretaria => ({
+      email: a.email!,
+      nome: a.name?.trim() || undefined,
+      resposta: paraResposta(a.responseStatus),
+    }));
+  if (task.selfResponseStatus) evento.minha_resposta = paraResposta(task.selfResponseStatus);
+
+  if (task.isRecurring) {
+    const regra = await getEventRecurrenceRule(ctx.accessToken, task.id, task.calendarId ?? "primary").catch(() => null);
+    if (regra) {
+      evento.regra_recorrencia = regra;
+      const fmt = formatGoogleRecurrence(regra);
+      evento.recorrencia_resumo = [fmt.summary, fmt.endHint].filter(Boolean).join(" · ") || undefined;
+    }
+  }
+
+  const plano = lerPlano(task.id);
+  if (plano?.etapas.length) {
+    evento.proximo_passo = proximoPasso(plano)?.titulo ?? null;
+    evento.progresso_etapas = progresso(plano).texto;
+  }
+
+  return { evento };
+}
+
+function paraResposta(status?: string): RespostaConvite | "pendente" {
+  if (status === "accepted") return "aceito";
+  if (status === "tentative") return "talvez";
+  if (status === "declined") return "recusado";
+  return "pendente";
+}
+
+/** Erro de "agenda só convidada" vira 409 com a explicação, não 500 genérico. */
+function traduzirErroGoogle(err: unknown): never {
+  if (err instanceof HttpError) throw err;
+  if (err instanceof ErroAgendaConvidada) throw new HttpError(409, err.message);
+  const status = extractErrorStatus(err);
+  if (status === 403) throw new HttpError(403, "Sem permissão de escrita nesta agenda.");
+  if (status === 404 || status === 410) throw new HttpError(404, "Evento não encontrado.");
+  throw err;
+}
+
+// ────────────────────────────── Exclusão ──────────────────────────────
+
+export async function excluirEvento(
+  ctx: SecretariaCtx,
+  entrada: ParamsExcluirEvento
+): Promise<{ apagado: true; id: string; titulo: string }> {
+  const input = normalizarEntrada<ParamsExcluirEvento>(entrada);
+  const id = input.id?.trim();
+  if (!id) throw new HttpError(400, "`id` é obrigatório");
+  const escopo = mapaEscopo(input.escopo);
+
+  const task = await getEventFromAnyCalendar(ctx.accessToken, id);
+  if (!task || !agendaPermitida(ctx, task.calendarId)) throw new HttpError(404, "Evento não encontrado");
+
+  try {
+    await deleteEvent(ctx.accessToken, task.id, task.calendarId ?? "primary", escopo);
+  } catch (err) {
+    traduzirErroGoogle(err);
+  }
+  return { apagado: true, id: task.id, titulo: task.title };
+}
+
+// ────────────────────────────── Convites (RSVP) ──────────────────────────────
+
+const RESPOSTA_GOOGLE: Record<RespostaConvite, "accepted" | "tentative" | "declined"> = {
+  aceito: "accepted",
+  talvez: "tentative",
+  recusado: "declined",
+};
+
+/** Convites em aberto (de ontem a 90 dias), apontando pra cópia que guarda a resposta. */
+export async function listarConvites(ctx: SecretariaCtx): Promise<{ convites: ConviteSecretaria[] }> {
+  const email = process.env.AUTH_USER_EMAIL?.trim() || (await listarEmailDoUsuario(ctx.accessToken));
+  if (!email) return { convites: [] };
+
+  const agora = Date.now();
+  const eventos = await listarConvitesGoogle(
+    ctx.accessToken,
+    email,
+    new Date(agora - 24 * 60 * 60_000),
+    new Date(agora + 90 * 24 * 60 * 60_000)
+  );
+  const pendentes = selecionarConvitesPendentes(eventos, { emailUsuario: email });
+
+  const convites: ConviteSecretaria[] = [];
+  for (const c of pendentes) {
+    if (!c.rsvp || !agendaPermitida(ctx, c.rsvp.calendarId)) continue;
+    const copia = eventos.find((e) => e.id === c.rsvp!.eventId && e.agendaId === c.rsvp!.calendarId) ?? c.evento;
+    convites.push({
+      id: c.rsvp.eventId,
+      agenda_id: c.rsvp.calendarId,
+      agenda: copia.agendaNome,
+      titulo: c.evento.summary,
+      inicio: c.evento.inicio,
+      dia_inteiro: c.evento.diaInteiro,
+      organizador: c.autorNome || c.autorEmail || undefined,
+    });
+  }
+  return { convites };
+}
+
+export async function responderConvite(
+  ctx: SecretariaCtx,
+  entrada: ParamsResponderConvite
+): Promise<{ evento: EventoSecretaria; resposta: RespostaConvite }> {
+  const input = normalizarEntrada<ParamsResponderConvite>(entrada);
+  const id = input.id?.trim();
+  if (!id) throw new HttpError(400, "`id` é obrigatório");
+  const status = RESPOSTA_GOOGLE[input.resposta];
+  if (!status) throw new HttpError(400, "`resposta` deve ser aceito, talvez ou recusado");
+  if (input.escopo !== undefined && input.escopo !== "esta" && input.escopo !== "todas") {
+    throw new HttpError(400, "`escopo` deve ser esta ou todas");
+  }
+
+  // Sem agenda: procura. Com agenda, usa o par exato (a cópia que guarda o RSVP).
+  let calendarId = input.agendaId?.trim();
+  if (!calendarId) {
+    const achado = await getEventFromAnyCalendar(ctx.accessToken, id);
+    if (!achado) throw new HttpError(404, "Evento não encontrado");
+    calendarId = achado.calendarId ?? "primary";
+  }
+  if (!agendaPermitida(ctx, calendarId)) throw new HttpError(404, "Evento não encontrado");
+
+  const email = process.env.AUTH_USER_EMAIL?.trim() || undefined;
+  let task: FlowTask;
+  try {
+    if (input.escopo === "esta") {
+      task = await updateEventRsvp(ctx.accessToken, id, calendarId, status, email, "this");
+    } else {
+      // A resposta de série mora no mestre; se ele recusar, cai pra ocorrência.
+      task = await updateEventRsvp(ctx.accessToken, id, calendarId, status, email, "all").catch(() =>
+        updateEventRsvp(ctx.accessToken, id, calendarId!, status, email, "this")
+      );
+    }
+  } catch (err) {
+    traduzirErroGoogle(err);
+  }
+  return { evento: toSecretariaEvent(task, ctx.timeZone), resposta: input.resposta };
+}
+
+// ────────────────────────────── Painéis ──────────────────────────────
+
+export async function obterEstatisticas(
+  ctx: SecretariaCtx,
+  params: { ano?: number }
+): Promise<EstatisticasSecretaria> {
+  const anoAtual = Number(getDateKeyInTimeZone(new Date(), ctx.timeZone).slice(0, 4));
+  const ano = params.ano === undefined || params.ano === null ? anoAtual : Number(params.ano);
+  if (!Number.isInteger(ano) || ano < 2020 || ano > 2035) throw new HttpError(400, "`ano` inválido");
+
+  const tasks = restringir(
+    ctx,
+    await getEventsInRange(
+      ctx.accessToken,
+      new Date(`${ano}-01-01T00:00:00.000Z`),
+      new Date(`${ano + 1}-01-01T00:00:00.000Z`),
+      ctx.timeZone
+    )
+  );
+  const e = calcularEstatisticas(tasks, ano, ctx.timeZone);
+  return {
+    ano,
+    total: e.totals.total,
+    concluidos: e.totals.completed,
+    taxa: e.totals.rate,
+    sequencia_atual: e.streak.current,
+    melhor_sequencia: e.streak.best,
+    melhor_dia: e.bestDay ? { dia: e.bestDay.date, concluidos: e.bestDay.completed } : null,
+    media_dias_para_concluir: e.avgDaysToComplete,
+    por_mes: e.byMonth.map((m) => ({ mes: m.label, total: m.total, concluidos: m.completed })),
+    pilares_semana: e.weeklyPillars.map((p) => ({
+      pilar: p.pillar,
+      horas: p.hours,
+      pct: p.pct,
+      dias_sem_atividade: p.consecutiveZeroDays,
+    })),
+    operacional_repetitivo: e.repetitiveOperational.map((r) => ({ titulo: r.title, semanas: r.weeks })),
+  };
+}
+
+/** Painel de Cobrança: delegações abertas por pessoa, atrasadas primeiro. */
+export async function listarCobranca(ctx: SecretariaCtx): Promise<CobrancaSecretaria> {
+  const todayKey = getDateKeyInTimeZone(new Date(), ctx.timeZone);
+  const { startUtc } = getUtcRangeForDateKey(shiftDateKey(todayKey, -180), ctx.timeZone);
+  const { endUtc } = getUtcRangeForDateKey(shiftDateKey(todayKey, 60), ctx.timeZone);
+  const tasks = restringir(ctx, await getEventsInRange(ctx.accessToken, startUtc, endUtc, ctx.timeZone)).filter(
+    (t) => !t.isCancelled && !t.isComplete
+  );
+
+  const situacao = { overdue: "atrasada", today: "vence_hoje", upcoming: "em_dia" } as const;
+  const pessoas = groupDelegations(tasks, ctx.timeZone).map((g) => ({
+    nome: g.name,
+    email: g.email,
+    atrasadas: g.overdue.length,
+    vence_hoje: g.today.length,
+    em_dia: g.upcoming.length,
+    itens: [...g.overdue, ...g.today, ...g.upcoming].map((i) => ({
+      evento: toSecretariaEvent(i.task, ctx.timeZone),
+      prazo: i.dueDateKey,
+      situacao: situacao[i.status],
+      dias_atraso: i.daysLate,
+    })),
+  }));
+  pessoas.sort((a, b) => b.atrasadas - a.atrasadas || b.vence_hoje - a.vence_hoje || a.nome.localeCompare(b.nome));
+  return { total_atrasadas: pessoas.reduce((s, p) => s + p.atrasadas, 0), pessoas };
+}
+
+/** Nomes já usados como responsável + convidados frequentes. */
+export async function listarContatos(ctx: SecretariaCtx): Promise<ContatosSecretaria> {
+  const responsaveis = listDelegateContacts().map((c) => ({ nome: c.name, usos: c.count, ultimo_uso: c.lastUsed }));
+  // Convidados frequentes cruzam todas as agendas graváveis — chave restrita não vê.
+  const frequentes = ctx.agendasPermitidas ? [] : await getFrequentAttendees(ctx.accessToken).catch(() => []);
+  return {
+    responsaveis,
+    convidados_frequentes: frequentes.map((f) => ({ email: f.email, nome: f.name, vezes: f.count })),
+  };
 }
 
 /**
@@ -283,6 +531,12 @@ export function criarBackendDireto(agendasPermitidas?: string[] | null): Secreta
     obterEtapas: async (params) => obterEtapas(await ctx(), params),
     definirEtapas: async (params) => definirEtapas(await ctx(), params),
     acaoEtapa: async (params) => acaoEtapa(await ctx(), params),
+    excluirEvento: async (params) => excluirEvento(await ctx(), params),
+    listarConvites: async () => listarConvites(await ctx()),
+    responderConvite: async (params) => responderConvite(await ctx(), params),
+    obterEstatisticas: async (params) => obterEstatisticas(await ctx(), params),
+    listarCobranca: async () => listarCobranca(await ctx()),
+    listarContatos: async () => listarContatos(await ctx()),
   };
 }
 
@@ -317,6 +571,9 @@ function normalizarEntrada<T extends object>(body: unknown): T {
     agenda_destino: "agendaDestino",
     dia_inteiro: "diaInteiro",
     remover_recorrencia: "removerRecorrencia",
+    adicionar_convidados: "adicionarConvidados",
+    remover_convidados: "removerConvidados",
+    agenda_id: "agendaId",
     etapa_id: "etapaId",
     nova_data: "novaData",
   };
@@ -587,6 +844,16 @@ export async function criarEvento(
   const duracaoMinutos = validaDuracao(input.duracaoMinutos);
   const recurrence = montarRecorrencia(input.recorrencia, !input.horaInicio, ctx.timeZone);
 
+  // Plano inválido falha ANTES de criar o evento — senão sobraria evento sem plano.
+  const etapasEntrada = input.etapas;
+  if (etapasEntrada) {
+    try {
+      normalizarPlano("validacao", etapasEntrada);
+    } catch (e) {
+      throw new HttpError(400, e instanceof Error ? `Etapas: ${e.message}` : "Etapas inválidas");
+    }
+  }
+
   const calendarId = await resolverAgendaGravavel(ctx, input.agenda);
   const { startTime, endTime } = montarHorarios(
     input.data,
@@ -618,11 +885,29 @@ export async function criarEvento(
     ctx.timeZone
   );
 
-  return { evento: toSecretariaEvent(task, ctx.timeZone) };
+  const evento: EventoSecretaria = toSecretariaEvent(task, ctx.timeZone);
+  if (etapasEntrada) {
+    const plano = normalizarPlano(task.id, etapasEntrada);
+    salvarPlano(plano);
+    evento.proximo_passo = proximoPasso(plano)?.titulo ?? null;
+    evento.progresso_etapas = progresso(plano).texto;
+  }
+  return { evento };
 }
 
 /** Atualiza um evento existente (ou marca como concluído). */
 export async function atualizarEvento(
+  ctx: SecretariaCtx,
+  entrada: ParamsAtualizarEvento
+): Promise<{ evento: EventoSecretaria }> {
+  try {
+    return await atualizarEventoSemTraducao(ctx, entrada);
+  } catch (err) {
+    traduzirErroGoogle(err);
+  }
+}
+
+async function atualizarEventoSemTraducao(
   ctx: SecretariaCtx,
   entrada: ParamsAtualizarEvento
 ): Promise<{ evento: EventoSecretaria }> {
@@ -648,6 +933,22 @@ export async function atualizarEvento(
     throw new HttpError(400, "`duracaoMinutos` não combina com `diaInteiro: true` nem com `horaFim`.");
   }
   const removerRecorrencia = mapaBooleano(input.removerRecorrencia, "removerRecorrencia");
+  const listaEmails = (valor: unknown, campo: string): string[] | undefined => {
+    if (valor === undefined || valor === null) return undefined;
+    if (!Array.isArray(valor) || valor.some((v) => typeof v !== "string" || !/^[^\s@]+@[^\s@]+$/.test(v.trim()))) {
+      throw new HttpError(400, `\`${campo}\` deve ser uma lista de e-mails.`);
+    }
+    return valor.map((v: string) => v.trim().toLowerCase());
+  };
+  const convidados = listaEmails(input.convidados, "convidados");
+  const adicionar = listaEmails(input.adicionarConvidados, "adicionarConvidados");
+  const remover = listaEmails(input.removerConvidados, "removerConvidados");
+  if (convidados && (adicionar || remover)) {
+    throw new HttpError(400, "`convidados` (substitui a lista) não combina com `adicionarConvidados`/`removerConvidados`.");
+  }
+  if (input.acao !== undefined && input.acao !== "concluir" && input.acao !== "reabrir") {
+    throw new HttpError(400, "`acao` deve ser concluir ou reabrir.");
+  }
   if (removerRecorrencia && input.recorrencia !== undefined) {
     throw new HttpError(400, "`recorrencia` e `removerRecorrencia` são exclusivos.");
   }
@@ -812,10 +1113,21 @@ export async function atualizarEvento(
     );
   }
 
-  // Concluir por último: assim marcar como concluído não descarta as outras
-  // alterações pedidas na mesma chamada.
+  if (convidados || adicionar || remover) {
+    const atuais = (existente.attendees ?? []).map((a) => a.email?.toLowerCase()).filter((e): e is string => !!e);
+    const final = convidados ?? [
+      ...atuais.filter((e) => !remover?.includes(e)),
+      ...(adicionar ?? []).filter((e) => !atuais.includes(e)),
+    ];
+    task = await definirConvidados(ctx.accessToken, task.id, calendarId, final, escopo === "all" ? "all" : "this");
+  }
+
+  // Concluir/reabrir por último: assim não descarta as outras alterações
+  // pedidas na mesma chamada.
   if (input.acao === "concluir") {
     task = await markEventComplete(ctx.accessToken, task.id, calendarId, escopo);
+  } else if (input.acao === "reabrir") {
+    task = await markEventIncomplete(ctx.accessToken, task.id, calendarId);
   }
 
   // Mover para outra agenda — por último, porque o `move` do Google não

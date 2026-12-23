@@ -33,7 +33,29 @@ export interface EventoSecretaria {
   categoria?: string;
   pilar?: string;
   convidados: string[];
+
+  // ── Só no detalhe (`listarEventoPorId`) ──
+  /** Convidados com e-mail e resposta — o e-mail é o que edita a lista. */
+  convidados_detalhe?: ConvidadoSecretaria[];
+  /** Minha resposta ao convite, quando sou convidado. */
+  minha_resposta?: RespostaConvite | "pendente";
+  /** Linhas cruas da série (["RRULE:FREQ=WEEKLY;BYDAY=MO"]). */
+  regra_recorrencia?: string[];
+  /** "Semanalmente (seg) · Termina em 31/03/2027". */
+  recorrencia_resumo?: string;
+  /** Próximo passo do plano de etapas, se houver. */
+  proximo_passo?: string | null;
+  /** "2 de 5 etapas concluídas", se houver plano. */
+  progresso_etapas?: string;
 }
+
+export interface ConvidadoSecretaria {
+  email: string;
+  nome?: string;
+  resposta: RespostaConvite | "pendente";
+}
+
+export type RespostaConvite = "aceito" | "talvez" | "recusado";
 
 export interface Pagina<T> {
   dados: T[];
@@ -47,6 +69,8 @@ export interface AgendaSecretaria {
 }
 
 export interface ParamsListarEventos {
+  /** Texto livre (título, descrição, local), sem acento/maiúscula. */
+  busca?: string;
   de?: string;
   ate?: string;
   agenda?: string;
@@ -98,6 +122,18 @@ export interface SecretariaBackend {
   // Escrita (Fase 4) — só liberado com o token de escrita.
   criarEvento(params: ParamsCriarEvento): Promise<{ evento: EventoSecretaria }>;
   atualizarEvento(params: ParamsAtualizarEvento): Promise<{ evento: EventoSecretaria }>;
+
+  /** Apaga o evento (exige escrita). */
+  excluirEvento(params: ParamsExcluirEvento): Promise<{ apagado: true; id: string; titulo: string }>;
+
+  // Convites (RSVP).
+  listarConvites(): Promise<{ convites: ConviteSecretaria[] }>;
+  responderConvite(params: ParamsResponderConvite): Promise<{ evento: EventoSecretaria; resposta: RespostaConvite }>;
+
+  // Painéis da tela.
+  obterEstatisticas(params: { ano?: number }): Promise<EstatisticasSecretaria>;
+  listarCobranca(): Promise<CobrancaSecretaria>;
+  listarContatos(): Promise<ContatosSecretaria>;
 
   // Cronograma em etapas do evento.
   obterEtapas(params: { id: string }): Promise<PlanoSecretaria>;
@@ -192,6 +228,75 @@ export interface RecorrenciaSimples {
   rrule?: string;
 }
 
+export interface ParamsExcluirEvento {
+  id: string;
+  /** Padrão: "esta" (só a ocorrência). */
+  escopo?: Escopo;
+}
+
+export interface ConviteSecretaria {
+  /** Id da cópia onde a resposta é gravada (passe junto com `agenda_id`). */
+  id: string;
+  agenda_id: string;
+  agenda: string;
+  titulo: string;
+  /** ISO com hora, ou YYYY-MM-DD em dia inteiro. */
+  inicio: string;
+  dia_inteiro: boolean;
+  organizador?: string;
+}
+
+export interface ParamsResponderConvite {
+  id: string;
+  resposta: RespostaConvite;
+  /** Agenda da cópia (vem de `listarConvites`). Sem ela, procura em todas. */
+  agendaId?: string;
+  /** Série recorrente: "todas" (padrão) responde a série; "esta", só a ocorrência. */
+  escopo?: "esta" | "todas";
+}
+
+export interface EstatisticasSecretaria {
+  ano: number;
+  total: number;
+  concluidos: number;
+  /** % de concluídos no ano. */
+  taxa: number;
+  sequencia_atual: number;
+  melhor_sequencia: number;
+  melhor_dia: { dia: string; concluidos: number } | null;
+  media_dias_para_concluir: number | null;
+  por_mes: { mes: string; total: number; concluidos: number }[];
+  pilares_semana: { pilar: string; horas: number; pct: number; dias_sem_atividade: number }[];
+  /** Operacionais que se repetem em 3+ semanas — candidatos a delegar/automatizar. */
+  operacional_repetitivo: { titulo: string; semanas: number }[];
+}
+
+export interface CobrancaSecretaria {
+  total_atrasadas: number;
+  pessoas: {
+    nome: string;
+    email?: string;
+    atrasadas: number;
+    vence_hoje: number;
+    em_dia: number;
+    itens: {
+      evento: EventoSecretaria;
+      prazo: string;
+      situacao: "atrasada" | "vence_hoje" | "em_dia";
+      dias_atraso: number;
+    }[];
+  }[];
+}
+
+export interface ContatosSecretaria {
+  /** Nomes já usados como responsável — use a grafia exata daqui. */
+  responsaveis: { nome: string; usos: number; ultimo_uso: string }[];
+  convidados_frequentes: { email: string; nome?: string; vezes: number }[];
+}
+
+/** Plano de etapas na criação do evento (mesmo formato do `definirEtapas`). */
+export type EtapasNaCriacao = Omit<ParamsDefinirEtapas, "id">;
+
 export interface ParamsCriarEvento {
   titulo: string;
   /** Data do evento (YYYY-MM-DD). */
@@ -220,6 +325,8 @@ export interface ParamsCriarEvento {
   convidados?: string[];
   /** Recorrência: campos simples ou linhas cruas (["RRULE:FREQ=WEEKLY;BYDAY=MO"]). */
   recorrencia?: RecorrenciaSimples | string[];
+  /** Meta, prazo e etapas já na criação. */
+  etapas?: EtapasNaCriacao;
 }
 
 export interface ParamsAtualizarEvento {
@@ -262,7 +369,13 @@ export interface ParamsAtualizarEvento {
   /** Destaque com estrela. Independe das tags. */
   importante?: boolean;
   responsavel?: string;
-  /** "concluir" marca o evento como concluído. */
-  acao?: "concluir";
+  /** Substitui a lista inteira de convidados (e-mails). `[]` remove todos. */
+  convidados?: string[];
+  /** Acrescenta convidados (e-mails), mantendo os atuais. */
+  adicionarConvidados?: string[];
+  /** Tira convidados (e-mails), mantendo os demais. */
+  removerConvidados?: string[];
+  /** "concluir" marca como concluído; "reabrir" desfaz a conclusão. */
+  acao?: "concluir" | "reabrir";
   escopo?: Escopo;
 }

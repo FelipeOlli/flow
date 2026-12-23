@@ -7,7 +7,7 @@ import type { ParamsCriarEvento } from "@/lib/secretaria-backend";
 /**
  * Lista eventos por período, agenda e status.
  *
- * Query: de=YYYY-MM-DD · ate=YYYY-MM-DD · agenda=nome|Id · status=aberto,concluido
+ * Query: busca=texto · de=YYYY-MM-DD · ate=YYYY-MM-DD · agenda=nome|Id · status=aberto,concluido
  *        limite=N (máx. 500) · offset=N · tz=timezone
  *
  * Sem `de`/`ate` o padrão é de 7 dias atrás a 60 dias à frente.
@@ -15,6 +15,7 @@ import type { ParamsCriarEvento } from "@/lib/secretaria-backend";
 export async function GET(req: NextRequest) {
   return secretariaRoute(req, (ctx) =>
     listarEventos(ctx, {
+      busca: req.nextUrl.searchParams.get("busca") ?? undefined,
       de: req.nextUrl.searchParams.get("de") ?? undefined,
       ate: req.nextUrl.searchParams.get("ate") ?? undefined,
       agenda: req.nextUrl.searchParams.get("agenda") ?? undefined,

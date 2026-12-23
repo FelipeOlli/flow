@@ -803,3 +803,187 @@ test("evento avulso vira recorrente pelo PATCH", async () => {
     await apagarNoGoogle(ev.id, ev.agenda_id);
   }
 });
+
+// ─────────────────────── 360 do MCP: validação (sem gravar) ───────────────────────
+
+test("PATCH recusa convidados junto com adicionar_convidados", async () => {
+  const { status, body } = await api("/api/secretaria/eventos/qualquer-id", {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { convidados: ["a@x.com"], adicionar_convidados: ["b@x.com"] },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /convidados/i);
+});
+
+test("PATCH recusa convidado que não é e-mail", async () => {
+  const { status, body } = await api("/api/secretaria/eventos/qualquer-id", {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { adicionar_convidados: ["André"] },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /e-mail/i);
+});
+
+test("PATCH recusa acao desconhecida", async () => {
+  const { status } = await api("/api/secretaria/eventos/qualquer-id", {
+    token: WRITE_TOKEN,
+    method: "PATCH",
+    body: { acao: "arquivar" },
+  });
+  assert.equal(status, 400);
+});
+
+test("DELETE exige token de escrita", async () => {
+  const { status } = await api("/api/secretaria/eventos/qualquer-id", { token: TOKEN, method: "DELETE" });
+  assert.equal(status, 401);
+});
+
+test("POST rsvp recusa resposta desconhecida", async () => {
+  const { status, body } = await api("/api/secretaria/eventos/qualquer-id/rsvp", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { resposta: "sim" },
+  });
+  assert.equal(status, 400);
+  assert.match(body.erro, /resposta/i);
+});
+
+test("GET estatisticas recusa ano inválido", async () => {
+  const { status } = await api("/api/secretaria/estatisticas?ano=1999", { token: TOKEN });
+  assert.equal(status, 400);
+});
+
+// ─────────────────────── 360 do MCP: leitura (Google real) ───────────────────────
+
+test("GET estatisticas devolve o resumo do ano", async () => {
+  const { status, body } = await api("/api/secretaria/estatisticas", { token: TOKEN });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(typeof body.taxa, "number");
+  assert.equal(body.por_mes.length, 12);
+  assert.equal(body.pilares_semana.length, 4);
+});
+
+test("GET cobranca agrupa por pessoa", async () => {
+  const { status, body } = await api("/api/secretaria/cobranca", { token: TOKEN });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(typeof body.total_atrasadas, "number");
+  assert.ok(Array.isArray(body.pessoas));
+});
+
+test("GET contatos devolve responsáveis e convidados", async () => {
+  const { status, body } = await api("/api/secretaria/contatos", { token: TOKEN });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.ok(Array.isArray(body.responsaveis));
+  assert.ok(Array.isArray(body.convidados_frequentes));
+});
+
+test("GET convites devolve a lista", async () => {
+  const { status, body } = await api("/api/secretaria/convites", { token: TOKEN });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.ok(Array.isArray(body.convites));
+});
+
+// ─────────────────────── 360 do MCP: escrita (Google real) ───────────────────────
+
+test("cria com etapas, acha pela busca, apaga pela API", async () => {
+  const titulo = "zzteste busca etapas flow";
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo,
+      data: "2026-12-18",
+      hora_inicio: "11:00",
+      etapas: { meta: "testar", etapas: [{ titulo: "Abrir o arquivo" }, { titulo: "Revisar" }] },
+    },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  const ev = criado.body.evento;
+  try {
+    assert.equal(ev.proximo_passo, "Abrir o arquivo");
+
+    const busca = await api(`/api/secretaria/eventos?busca=${encodeURIComponent("ZZTESTE etapas")}&de=2026-12-18&ate=2026-12-18`, {
+      token: TOKEN,
+    });
+    assert.equal(busca.status, 200);
+    assert.ok(busca.body.dados.some((e) => e.id === ev.id), "busca não achou o evento");
+
+    const detalhe = await api(`/api/secretaria/eventos/${encodeURIComponent(ev.id)}`, { token: TOKEN });
+    assert.equal(detalhe.body.evento.progresso_etapas, "0 de 2 etapas concluídas");
+
+    const apagado = await api(`/api/secretaria/eventos/${encodeURIComponent(ev.id)}`, { token: WRITE_TOKEN, method: "DELETE" });
+    assert.equal(apagado.status, 200, JSON.stringify(apagado.body));
+    const depois = await api(`/api/secretaria/eventos/${encodeURIComponent(ev.id)}`, { token: TOKEN });
+    assert.ok(depois.status === 404 || depois.body?.evento?.status === "cancelado", `ainda existe: ${depois.status}`);
+  } finally {
+    await apagarNoGoogle(ev.id, ev.agenda_id);
+  }
+});
+
+test("adiciona e remove convidado, conclui e reabre", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: { titulo: "teste convidados e reabrir", data: "2026-12-19", hora_inicio: "10:00" },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  const ev = criado.body.evento;
+  const url = `/api/secretaria/eventos/${encodeURIComponent(ev.id)}`;
+  try {
+    let r = await api(url, { token: WRITE_TOKEN, method: "PATCH", body: { adicionar_convidados: ["teste.flow@example.com", "outro.flow@example.com"] } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    let d = await api(url, { token: TOKEN });
+    assert.deepEqual(d.body.evento.convidados_detalhe.map((c) => c.email).sort(), ["outro.flow@example.com", "teste.flow@example.com"]);
+
+    r = await api(url, { token: WRITE_TOKEN, method: "PATCH", body: { remover_convidados: ["outro.flow@example.com"] } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    d = await api(url, { token: TOKEN });
+    assert.deepEqual(d.body.evento.convidados_detalhe.map((c) => c.email), ["teste.flow@example.com"]);
+
+    r = await api(url, { token: WRITE_TOKEN, method: "PATCH", body: { acao: "concluir" } });
+    assert.equal(r.body.evento.status, "concluido");
+    r = await api(url, { token: WRITE_TOKEN, method: "PATCH", body: { acao: "reabrir" } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.evento.status, "aberto");
+  } finally {
+    await apagarNoGoogle(ev.id, ev.agenda_id);
+  }
+});
+
+test("editar 'seguintes' numa série com COUNT mantém só as ocorrências que faltam", async () => {
+  const criado = await api("/api/secretaria/eventos", {
+    token: WRITE_TOKEN,
+    method: "POST",
+    body: {
+      titulo: "zzteste count seguintes",
+      data: "2027-01-04",
+      hora_inicio: "08:00",
+      recorrencia: { frequencia: "diaria", vezes: 4 },
+    },
+  });
+  assert.equal(criado.status, 200, JSON.stringify(criado.body));
+  const ev = criado.body.evento;
+  let novaSerie;
+  try {
+    const lista = await api("/api/secretaria/eventos?busca=zzteste%20count&de=2027-01-04&ate=2027-01-10", { token: TOKEN });
+    const ocorrencias = lista.body.dados.filter((e) => e.titulo === "zzteste count seguintes");
+    assert.equal(ocorrencias.length, 4);
+    const terceira = ocorrencias.find((e) => e.dia === "2027-01-06");
+
+    const r = await api(`/api/secretaria/eventos/${encodeURIComponent(terceira.id)}`, {
+      token: WRITE_TOKEN,
+      method: "PATCH",
+      body: { titulo: "zzteste count seguintes B", escopo: "seguintes" },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    novaSerie = r.body.evento;
+
+    const d = await api(`/api/secretaria/eventos/${encodeURIComponent(novaSerie.id)}`, { token: TOKEN });
+    assert.ok(d.body.evento.regra_recorrencia.some((l) => /COUNT=2\b/.test(l)), JSON.stringify(d.body.evento.regra_recorrencia));
+  } finally {
+    await apagarNoGoogle(ev.id, ev.agenda_id);
+    if (novaSerie) await apagarNoGoogle(novaSerie.id, novaSerie.agenda_id);
+  }
+});

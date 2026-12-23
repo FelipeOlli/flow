@@ -17,6 +17,13 @@ import type {
   Pagina,
   PilarEvento,
   SecretariaBackend,
+  ParamsExcluirEvento,
+  ParamsResponderConvite,
+  ConviteSecretaria,
+  EstatisticasSecretaria,
+  CobrancaSecretaria,
+  ContatosSecretaria,
+  RespostaConvite,
 } from "./secretaria-backend";
 
 /**
@@ -53,7 +60,7 @@ export class FlowApiError extends Error {
 async function request<T>(
   caminho: string,
   params: Record<string, string | number | undefined> = {},
-  init?: { method?: "POST" | "PATCH" | "PUT"; body?: unknown; token?: string }
+  init?: { method?: "POST" | "PATCH" | "PUT" | "DELETE"; body?: unknown; token?: string }
 ): Promise<T> {
   if (!API_TOKEN) {
     throw new FlowApiError(
@@ -130,6 +137,7 @@ export function criarBackendHttp(): SecretariaBackend {
 
     listarEventos: async (params: ParamsListarEventos) => {
       const pagina = await request<Pagina<EventoSecretaria>>("/api/secretaria/eventos", {
+        busca: params.busca,
         de: params.de,
         ate: params.ate,
         agenda: params.agenda,
@@ -213,6 +221,31 @@ export function criarBackendHttp(): SecretariaBackend {
         { method: "POST", body: corpo, token: WRITE_TOKEN }
       );
     },
+
+    excluirEvento: async (params: ParamsExcluirEvento) =>
+      request<{ apagado: true; id: string; titulo: string }>(
+        `/api/secretaria/eventos/${encodeURIComponent(params.id)}`,
+        { escopo: params.escopo },
+        { method: "DELETE", token: WRITE_TOKEN }
+      ),
+
+    listarConvites: async () => request<{ convites: ConviteSecretaria[] }>("/api/secretaria/convites"),
+
+    responderConvite: async (params: ParamsResponderConvite) => {
+      const { id, ...corpo } = params;
+      return request<{ evento: EventoSecretaria; resposta: RespostaConvite }>(
+        `/api/secretaria/eventos/${encodeURIComponent(id)}/rsvp`,
+        {},
+        { method: "POST", body: corpo, token: WRITE_TOKEN }
+      );
+    },
+
+    obterEstatisticas: async (params) =>
+      request<EstatisticasSecretaria>("/api/secretaria/estatisticas", { ano: params.ano }),
+
+    listarCobranca: async () => request<CobrancaSecretaria>("/api/secretaria/cobranca"),
+
+    listarContatos: async () => request<ContatosSecretaria>("/api/secretaria/contatos"),
   };
 }
 
@@ -247,6 +280,23 @@ function formatarEvento(evento: EventoSecretaria): string {
   if (evento.local) partes.push(`| ${evento.local}`);
   if (evento.link_virtual) partes.push(`| 🎥 ${evento.link_virtual}`);
   return partes.join(" ");
+}
+
+/** Evento + o que só o detalhe traz. */
+function formatarDetalhe(evento: EventoSecretaria): string {
+  const linhas = [formatarEvento(evento)];
+  if (evento.descricao) linhas.push(`Descrição: ${evento.descricao}`);
+  if (evento.recorrencia_resumo) linhas.push(`Repete: ${evento.recorrencia_resumo}`);
+  if (evento.minha_resposta) linhas.push(`Minha resposta: ${evento.minha_resposta}`);
+  if (evento.convidados_detalhe?.length) {
+    linhas.push(
+      "Convidados: " +
+        evento.convidados_detalhe.map((c) => `${c.nome ? `${c.nome} <${c.email}>` : c.email} (${c.resposta})`).join(", ")
+    );
+  }
+  if (evento.progresso_etapas) linhas.push(`Etapas: ${evento.progresso_etapas}`);
+  if (evento.proximo_passo) linhas.push(`Próximo passo: ${evento.proximo_passo}`);
+  return linhas.join("\n");
 }
 
 function formatarLista(eventos: EventoSecretaria[], total: number): string {
@@ -301,7 +351,7 @@ export function criarServidorSecretaria(
         type: "text" as const,
         text:
           "Este conector está com o token de LEITURA: só consulta a agenda. " +
-          "Para criar, editar ou concluir eventos no Flow, o conector precisa do " +
+          "Para criar, editar, concluir, apagar ou responder convites no Flow, o conector precisa do " +
           "token de escrita (FLOW_API_WRITE_TOKEN).",
       },
     ],
@@ -320,8 +370,12 @@ export function criarServidorSecretaria(
       description:
         "Lista eventos do Flow (calendário do Felipe) por período, agenda e status. Use para perguntas como " +
         '"o que tenho hoje", "o que tem na agenda da Infotec/CF/DevPoint essa semana", "quais reuniões tenho ' +
-        'amanhã". Sem `de`/`ate`, cobre de 7 dias atrás a 60 dias à frente. Feriados são omitidos por padrão.',
+        'amanhã". Use `busca` para achar um evento pelo texto ("cadê a reunião do dossiê"): sem acento nem ' +
+        "maiúscula, todas as palavras precisam aparecer no título, descrição, local, agenda ou responsável. " +
+        "Sem `de`/`ate`, cobre de 7 dias atrás a 60 dias à frente (com `busca`, 180 dias pra cada lado). " +
+        "Feriados são omitidos por padrão.",
       inputSchema: {
+        busca: z.string().optional().describe("Texto a procurar (ex.: \"dossie contabil\")."),
         de: z.string().optional().describe("Data inicial (YYYY-MM-DD)."),
         ate: z.string().optional().describe("Data final (YYYY-MM-DD)."),
         agenda: z.string().optional().describe("Nome ou id da agenda (ex.: \"DevPoint\", \"TI CF Contabilidade\")."),
@@ -333,9 +387,9 @@ export function criarServidorSecretaria(
         offset: z.number().int().min(0).optional().describe("Ponto de partida da paginação."),
       },
     },
-    async ({ de, ate, agenda, status, limite, offset }) => {
+    async ({ busca, de, ate, agenda, status, limite, offset }) => {
       try {
-        const pagina = await dados.listarEventos({ de, ate, agenda, status, limite, offset });
+        const pagina = await dados.listarEventos({ busca, de, ate, agenda, status, limite, offset });
         return resposta(pagina, formatarLista(pagina.dados, pagina.paginacao.total));
       } catch (e) {
         return erro(e);
@@ -450,8 +504,9 @@ export function criarServidorSecretaria(
     {
       title: "Detalhe de um evento",
       description:
-        "Traz um evento específico pelo id, com descrição completa, convidados e responsável. Use quando o usuário " +
-        'pedir o detalhe de um evento específico.',
+        "Traz um evento específico pelo id, com descrição completa, responsável, convidados (e-mail + resposta), " +
+        "minha resposta ao convite, a regra de repetição (`regra_recorrencia` + resumo) e o próximo passo das etapas. " +
+        "Consulte antes de mudar convidados ou a repetição de um evento.",
       inputSchema: {
         id: z.string().min(1).describe("Id do evento (campo `id` da listagem)."),
       },
@@ -459,7 +514,7 @@ export function criarServidorSecretaria(
     async ({ id }) => {
       try {
         const { evento } = await dados.listarEventoPorId({ id });
-        return resposta({ evento }, formatarEvento(evento));
+        return resposta({ evento }, formatarDetalhe(evento));
       } catch (e) {
         return erro(e);
       }
@@ -485,6 +540,22 @@ export function criarServidorSecretaria(
     .describe("Repetição do evento. Sem `ate` nem `vezes`, repete sem fim.");
 
   type RecorrenciaArgs = z.infer<typeof recorrenciaSchema>;
+
+  const etapaSchema = z.object({
+    id: z.string().optional().describe("Id da etapa existente (mantém o histórico). Omita em etapa nova."),
+    titulo: z.string().min(1).describe("Passo concreto, começando com verbo."),
+    status: z.enum(["pendente", "em_andamento", "concluida", "pulada"]).optional(),
+    quem: z.enum(["usuario", "delegado", "visao"]).optional(),
+    responsavel: z.string().optional().describe("Nome de quem tem a etapa (quem = delegado)."),
+    previsto: z.string().optional().describe("Data prevista (YYYY-MM-DD)."),
+    minutos: z.number().int().positive().optional().describe("Esforço estimado."),
+    adiamentos: z.number().int().min(0).optional(),
+  });
+
+  const confirmarSchema = z.boolean().optional().describe("Gravar de verdade. Só true depois do usuário autorizar.");
+  const previa = (linhas: (string | false | undefined)[]) => ({
+    content: [{ type: "text" as const, text: [...linhas.filter(Boolean), "", "Confirme para eu gravar."].join("\n") }],
+  });
   const paraRecorrencia = (r: RecorrenciaArgs | undefined) =>
     r && {
       frequencia: r.frequencia,
@@ -538,6 +609,14 @@ export function criarServidorSecretaria(
           .optional()
           .describe("Duração em minutos, contada da hora de início (ex.: 90). Use no lugar de `hora_fim`."),
         recorrencia: recorrenciaSchema.optional(),
+        etapas: z
+          .object({
+            meta: z.string().optional().describe("Resultado esperado."),
+            prazo: z.string().optional().describe("Data de conclusão (YYYY-MM-DD)."),
+            etapas: z.array(etapaSchema).describe("Passos em ordem (verbo de ação, ~15 min cada)."),
+          })
+          .optional()
+          .describe("Cronograma em etapas já na criação (mesmas regras do `definir_etapas`)."),
         agenda: z.string().optional().describe("Nome ou id da agenda (ex.: \"DevPoint\"). Padrão: principal."),
         descricao: z.string().optional().describe("Descrição do evento."),
         local: z.string().optional().describe("Local físico do evento (endereço, sala, prédio)."),
@@ -572,6 +651,13 @@ export function criarServidorSecretaria(
           `• ${args.titulo}`,
           `• Quando: ${quando}`,
           args.recorrencia ? `• Repete: ${descreverRecorrencia(args.recorrencia)}` : "",
+          args.convidados?.length ? `• Convidados: ${args.convidados.join(", ")}` : "",
+          ...(args.etapas
+            ? [
+                `• Etapas (${args.etapas.etapas.length})${args.etapas.meta ? ` — meta: ${args.etapas.meta}` : ""}${args.etapas.prazo ? ` — prazo: ${args.etapas.prazo}` : ""}`,
+                ...args.etapas.etapas.map((e, i) => `   ${i + 1}. ${e.titulo}${e.previsto ? ` (${e.previsto})` : ""}`),
+              ]
+            : []),
           args.agenda ? `• Agenda: ${args.agenda}` : "",
           args.descricao ? `• Descrição: ${args.descricao}` : "",
           args.local ? `• Local: ${args.local}` : "",
@@ -603,6 +689,7 @@ export function criarServidorSecretaria(
           responsavel: args.responsavel,
           convidados: args.convidados,
           recorrencia: paraRecorrencia(args.recorrencia),
+          etapas: args.etapas,
         });
         return resposta({ evento }, `Criado ✓ ${formatarEvento(evento)}`);
       } catch (e) {
@@ -624,6 +711,10 @@ export function criarServidorSecretaria(
         "Duração: `duracao_minutos` muda o fim (mantém o início); sem ela, mudar a hora mantém a duração atual. " +
         "Repetição: `recorrencia` define/troca o padrão da SÉRIE INTEIRA (também transforma evento avulso em recorrente); " +
         "`remover_recorrencia: true` encerra a repetição a partir desta ocorrência. " +
+        "Convidados: `adicionar_convidados`/`remover_convidados` (e-mails) mexem só nesses; `convidados` substitui a lista. " +
+        "`acao: \"reabrir\"` desfaz a conclusão. " +
+        "Agenda só convidada (o organizador é outra pessoa): repetição, \"seguintes\" e convidados dão erro 409, " +
+        "porque o Google ignoraria — explique isso ao usuário. " +
         "IMPORTANTE: chame em duas etapas — primeiro SEM `confirmar` para mostrar ao " +
         "usuário o que vai mudar, e só depois que o usuário autorizar, chame de novo " +
         "com `confirmar: true`. " +
@@ -677,7 +768,13 @@ export function criarServidorSecretaria(
           .describe("Tag D: marca (true) ou desmarca (false) a tarefa como delegável — candidata a delegação permanente, aparece na Revisão Semanal. Exclusivo com `categoria`."),
         importante: z.boolean().optional().describe("Marca (true) ou desmarca (false) o destaque com estrela. Independe das tags."),
         responsavel: z.string().optional().describe("Novo responsável. String vazia remove a delegação."),
-        acao: z.enum(["concluir"]).optional().describe("\"concluir\" marca o evento como concluído."),
+        convidados: z.array(z.string()).optional().describe("Substitui a lista inteira de convidados (e-mails). [] remove todos."),
+        adicionar_convidados: z.array(z.string()).optional().describe("E-mails a acrescentar, mantendo os atuais."),
+        remover_convidados: z.array(z.string()).optional().describe("E-mails a tirar (veja os e-mails no `detalhe_evento`)."),
+        acao: z
+          .enum(["concluir", "reabrir"])
+          .optional()
+          .describe("\"concluir\" marca como concluído; \"reabrir\" desfaz a conclusão (restaura a cor)."),
         escopo: z
           .enum(["esta", "seguintes", "todas"])
           .optional()
@@ -707,6 +804,9 @@ export function criarServidorSecretaria(
           delegavel: args.delegavel,
           importante: args.importante,
           responsavel: args.responsavel,
+          convidados: args.convidados?.join(", "),
+          adicionar_convidados: args.adicionar_convidados?.join(", "),
+          remover_convidados: args.remover_convidados?.join(", "),
           acao: args.acao,
         })
           .filter(([, valor]) => valor !== undefined)
@@ -741,10 +841,220 @@ export function criarServidorSecretaria(
           delegavel: args.delegavel,
           importante: args.importante,
           responsavel: args.responsavel,
+          convidados: args.convidados,
+          adicionarConvidados: args.adicionar_convidados,
+          removerConvidados: args.remover_convidados,
           acao: args.acao,
           escopo: args.escopo as Escopo | undefined,
         });
         return resposta({ evento }, `Atualizado ✓ ${formatarEvento(evento)}`);
+      } catch (e) {
+        return erro(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "apagar_evento",
+    {
+      title: "Apagar evento no Flow",
+      description:
+        "Apaga um evento. NÃO TEM VOLTA: chame primeiro SEM `confirmar`, mostre o evento ao usuário e só apague " +
+        "com `confirmar: true` depois de um \"pode apagar\" explícito. Em série recorrente, `escopo`: \"esta\" " +
+        "(padrão), \"seguintes\" ou \"todas\". Em agenda só convidada, \"seguintes\" tira a série inteira daquela agenda. " +
+        "Para tarefa feita, prefira `atualizar_evento` com `acao: \"concluir\"` — apagar perde o histórico.",
+      inputSchema: {
+        id: z.string().min(1).describe("Id do evento."),
+        escopo: z.enum(["esta", "seguintes", "todas"]).optional().describe("Alcance em recorrentes. Padrão: só esta."),
+        confirmar: z.boolean().optional().describe("Apagar de verdade. Só true depois do usuário autorizar."),
+      },
+    },
+    async (args) => {
+      if (!podeEscrever) return semPermissao;
+      if (!args.confirmar) {
+        try {
+          const { evento } = await dados.listarEventoPorId({ id: args.id });
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: [
+                  "Vou APAGAR do Flow (não tem volta):",
+                  `• ${evento.dia} ${formatarEvento(evento)}`,
+                  evento.recorrente ? `• Escopo: ${args.escopo ?? "esta"} (evento recorrente)` : "",
+                  "",
+                  "Confirme para eu apagar.",
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
+              },
+            ],
+          };
+        } catch (e) {
+          return erro(e);
+        }
+      }
+      try {
+        const r = await dados.excluirEvento({ id: args.id, escopo: args.escopo as Escopo | undefined });
+        return resposta(r, `Apagado ✓ ${r.titulo}`);
+      } catch (e) {
+        return erro(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "listar_convites",
+    {
+      title: "Convites em aberto",
+      description:
+        "Lista os convites que ainda esperam resposta (de ontem a 90 dias à frente), com quem convidou. " +
+        "Para responder, use `responder_convite` com o `id` e o `agenda_id` daqui.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const { convites } = await dados.listarConvites();
+        const texto = convites.length
+          ? convites
+              .map(
+                (c) =>
+                  `• ${c.dia_inteiro ? c.inicio : `${c.inicio.slice(0, 10)} ${c.inicio.slice(11, 16)}`}  ${c.titulo} ` +
+                  `[${c.agenda}]${c.organizador ? ` — de ${c.organizador}` : ""}  [id: ${c.id}]`
+              )
+              .join("\n")
+          : "Nenhum convite em aberto.";
+        return resposta({ convites }, texto);
+      } catch (e) {
+        return erro(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "responder_convite",
+    {
+      title: "Responder convite",
+      description:
+        "Aceita, marca talvez ou recusa um convite (RSVP no Google). Chame primeiro SEM `confirmar` e só grave " +
+        "com `confirmar: true` depois do usuário autorizar. Passe o `agenda_id` que veio do `listar_convites` — " +
+        "é a cópia que guarda a resposta. Em série, o padrão responde a série toda.",
+      inputSchema: {
+        id: z.string().min(1).describe("Id do evento (de `listar_convites`)."),
+        resposta: z.enum(["aceito", "talvez", "recusado"]),
+        agenda_id: z.string().optional().describe("Agenda da cópia (de `listar_convites`)."),
+        escopo: z.enum(["esta", "todas"]).optional().describe("Série recorrente: todas (padrão) ou só esta ocorrência."),
+        confirmar: confirmarSchema,
+      },
+    },
+    async (args) => {
+      if (!podeEscrever) return semPermissao;
+      if (!args.confirmar) {
+        return previa([
+          `Vou responder "${args.resposta}" ao convite ${args.id}`,
+          args.escopo === "esta" ? "• Só esta ocorrência" : "• Série inteira (se for recorrente)",
+        ]);
+      }
+      try {
+        const r = await dados.responderConvite({
+          id: args.id,
+          resposta: args.resposta as RespostaConvite,
+          agendaId: args.agenda_id,
+          escopo: args.escopo,
+        });
+        return resposta(r, `Respondido (${r.resposta}) ✓ ${formatarEvento(r.evento)}`);
+      } catch (e) {
+        return erro(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "estatisticas",
+    {
+      title: "Estatísticas (dashboard)",
+      description:
+        "Os números do dashboard do Flow: concluídos no ano e por mês, taxa, sequência de dias, melhor dia, tempo " +
+        "médio até concluir, horas por pilar na semana (e há quantos dias um pilar está sem atividade) e as tarefas " +
+        "operacionais que se repetem (candidatas a delegar ou automatizar). Use para \"como estou indo\", " +
+        "\"equilíbrio dos pilares\", revisão semanal.",
+      inputSchema: {
+        ano: z.number().int().min(2020).max(2035).optional().describe("Ano (padrão: o atual)."),
+      },
+    },
+    async ({ ano }) => {
+      try {
+        const e = await dados.obterEstatisticas({ ano });
+        const linhas = [
+          `${e.ano}: ${e.concluidos} de ${e.total} concluídos (${e.taxa}%) · sequência ${e.sequencia_atual} dia(s), melhor ${e.melhor_sequencia}`,
+          e.media_dias_para_concluir !== null ? `Tempo médio até concluir: ${e.media_dias_para_concluir} dia(s)` : "",
+          "Pilares na semana: " +
+            e.pilares_semana
+              .map((p) => `${p.pilar} ${p.horas}h (${p.pct}%)${p.dias_sem_atividade >= 3 ? ` ⚠ ${p.dias_sem_atividade}d parado` : ""}`)
+              .join(" · "),
+          e.operacional_repetitivo.length
+            ? "Operacional repetitivo: " + e.operacional_repetitivo.slice(0, 5).map((r) => `${r.titulo} (${r.semanas} sem.)`).join(", ")
+            : "",
+        ].filter(Boolean);
+        return resposta(e, linhas.join("\n"));
+      } catch (err) {
+        return erro(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "cobranca",
+    {
+      title: "Painel de cobrança",
+      description:
+        "Todas as delegações em aberto agrupadas por pessoa, com as atrasadas primeiro (prazo = dia do evento). " +
+        "Use para \"quem está devendo\", \"o que preciso cobrar\". Para uma pessoa só, `eventos_por_responsavel`.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const c = await dados.listarCobranca();
+        const texto = c.pessoas.length
+          ? [
+              `${c.total_atrasadas} atrasada(s) no total.`,
+              ...c.pessoas.map(
+                (p) =>
+                  `\n${p.nome}: ${p.atrasadas} atrasada(s), ${p.vence_hoje} hoje, ${p.em_dia} em dia\n` +
+                  p.itens
+                    .map(
+                      (i) =>
+                        `  • ${i.evento.titulo} — ${i.situacao === "atrasada" ? `${i.dias_atraso}d de atraso` : i.situacao === "vence_hoje" ? "vence hoje" : `prazo ${i.prazo}`}  [id: ${i.evento.id}]`
+                    )
+                    .join("\n")
+              ),
+            ].join("\n")
+          : "Nenhuma delegação em aberto.";
+        return resposta(c, texto);
+      } catch (e) {
+        return erro(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "contatos",
+    {
+      title: "Responsáveis e convidados conhecidos",
+      description:
+        "Nomes já usados como responsável (use a grafia exata daqui ao preencher `responsavel` — nome diferente vira " +
+        "outra pessoa na cobrança) e os convidados mais frequentes com e-mail (pra preencher `convidados`).",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const c = await dados.listarContatos();
+        const linhas = [
+          "Responsáveis: " + (c.responsaveis.map((r) => `${r.nome} (${r.usos}×)`).join(", ") || "nenhum"),
+          "Convidados frequentes: " +
+            (c.convidados_frequentes.map((f) => (f.nome ? `${f.nome} <${f.email}>` : f.email)).join(", ") || "nenhum"),
+        ];
+        return resposta(c, linhas.join("\n"));
       } catch (e) {
         return erro(e);
       }
@@ -790,20 +1100,7 @@ export function criarServidorSecretaria(
         id: z.string().min(1).describe("Id do evento."),
         meta: z.string().optional().describe("Resultado esperado — define quando o evento está concluído."),
         prazo: z.string().optional().describe("Data de conclusão (YYYY-MM-DD)."),
-        etapas: z
-          .array(
-            z.object({
-              id: z.string().optional().describe("Id da etapa existente (mantém o histórico). Omita em etapa nova."),
-              titulo: z.string().min(1).describe("Passo concreto, começando com verbo."),
-              status: z.enum(["pendente", "em_andamento", "concluida", "pulada"]).optional(),
-              quem: z.enum(["usuario", "delegado", "visao"]).optional(),
-              responsavel: z.string().optional().describe("Nome de quem tem a etapa (quem = delegado)."),
-              previsto: z.string().optional().describe("Data prevista (YYYY-MM-DD)."),
-              minutos: z.number().int().positive().optional().describe("Esforço estimado."),
-              adiamentos: z.number().int().min(0).optional(),
-            })
-          )
-          .describe("Lista completa e ordenada das etapas."),
+        etapas: z.array(etapaSchema).describe("Lista completa e ordenada das etapas."),
         confirmar: z.boolean().optional().describe("Gravar de verdade. Só true depois do usuário aprovar."),
       },
     },
